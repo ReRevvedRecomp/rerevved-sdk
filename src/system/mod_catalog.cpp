@@ -250,10 +250,13 @@ ModPackage ParsePackage(const std::filesystem::path& mod_root, std::string_view 
   }
 
   const auto script_version = table["manifest_version"].value<int64_t>();
-  const bool script = table["manifest_version"].is_integer() && script_version && *script_version == kModManifestVersionScript;
-  if (script) package.payload_kind = ModPayloadKind::kLua;
+  const bool script = table["manifest_version"].is_integer() && script_version &&
+                      *script_version == kModManifestVersionScript;
+  if (script)
+    package.payload_kind = ModPayloadKind::kLua;
   for (const auto& [key, value] : table) {
-    if (key != "manifest_version" && key != "mod" && !(script && key == "payload")) {
+    if (key != "manifest_version" && key != "mod" &&
+        !(script && (key == "payload" || key == "content"))) {
       AddDiagnostic(package, ModDiagnosticSeverity::kWarning, false,
                     "unknown manifest field '" + std::string(key) + "'", manifest_path);
     }
@@ -294,7 +297,8 @@ ModPackage ParsePackage(const std::filesystem::path& mod_root, std::string_view 
   valid = ReadRequiredString(*mod_table, "id", package.id, package) && valid;
   valid = ReadRequiredString(*mod_table, "name", package.display_name, package) && valid;
   valid = ReadRequiredString(*mod_table, "version", package.version, package) && valid;
-  if (!script) valid = ReadRequiredString(*mod_table, "code", package.code, package) && valid;
+  if (!script)
+    valid = ReadRequiredString(*mod_table, "code", package.code, package) && valid;
   valid = ReadOptionalString(*mod_table, "author", package.author, package) && valid;
   valid = ReadOptionalString(*mod_table, "description", package.description, package) && valid;
   const auto* min_game_version = FindNode(*mod_table, "min_game_version");
@@ -383,9 +387,52 @@ ModPackage ParsePackage(const std::filesystem::path& mod_root, std::string_view 
       }
     };
     check_native(check_native, table);
+    const auto* content_node = FindNode(table, "content");
+    if (content_node) {
+      const auto* content = content_node->as_table();
+      if (!content) {
+        reject("[content] must be a table");
+      } else {
+        for (const auto& [key, value] : *content) {
+          if (key != "kind" && key != "definition")
+            reject("unknown [content] field '" + std::string(key) + "'");
+        }
+        constexpr std::string_view name_characters = "abcdefghijklmnopqrstuvwxyz0123456789_-";
+        auto kind = (*content)["kind"].value<std::string>();
+        if (!kind || kind->empty() || kind->size() > 63 ||
+            kind->find_first_not_of(name_characters) != std::string::npos)
+          reject("[content].kind must be 1 to 63 lowercase letters, digits, '_' or '-'");
+        else
+          package.content_kind = std::move(*kind);
+        if (content->contains("definition")) {
+          auto definition = (*content)["definition"].value<std::string>();
+          const auto stem_end = definition ? definition->find('.') : std::string::npos;
+          // One dot keeps the name a plain stem and extension directly in the package.
+          const bool named = definition && definition->size() <= 63 &&
+                             stem_end != std::string::npos && stem_end != 0 &&
+                             stem_end + 1 < definition->size() &&
+                             definition->find('.', stem_end + 1) == std::string::npos &&
+                             definition->find_first_not_of(std::string(name_characters) + ".") ==
+                                 std::string::npos;
+          if (!named) {
+            reject("[content].definition must be a lowercase file name with one extension");
+          } else {
+            const auto path = mod_root / *definition;
+            if (!IsSafeModPackageFile(mod_root, *definition)) {
+              reject("unsafe or missing content definition '" + *definition + "'");
+            } else {
+              package.content_definition = std::move(*definition);
+              package.content_definition_path = path;
+            }
+          }
+        }
+      }
+    }
     const auto* payload_node = FindNode(table, "payload");
     const auto* payload = payload_node ? payload_node->as_table() : nullptr;
-    if (!payload) {
+    if (!payload_node && content_node) {
+      package.payload_kind = ModPayloadKind::kNone;
+    } else if (!payload) {
       reject("missing required [payload] table");
     } else {
       constexpr std::array<std::string_view, 5> fields = {"kind", "entry", "api", "api_version",
@@ -465,6 +512,11 @@ ModPackage ParsePackage(const std::filesystem::path& mod_root, std::string_view 
   if (script) {
     package.platform_compatible = true;
     package.plugin_abi_compatible = true;
+    if (package.payload_kind == ModPayloadKind::kNone) {
+      package.status = package.game_compatible ? ModPackageStatus::kReady
+                                               : ModPackageStatus::kIncompatibleGameVersion;
+      return package;
+    }
     bool supported = false;
     bool matched = false;
     for (const auto& contract : contracts) {
@@ -651,7 +703,8 @@ void ModCatalog::SetDesired(std::string_view id, bool desired_state, std::option
   }
 }
 
-void ModCatalog::SetActive(std::string_view id, bool active_state, std::optional<size_t> order) noexcept {
+void ModCatalog::SetActive(std::string_view id, bool active_state,
+                           std::optional<size_t> order) noexcept {
   if (auto* package = Find(id)) {
     package->active = active_state;
     package->active_order = active_state ? order : std::nullopt;
@@ -668,7 +721,8 @@ void ModCatalog::MarkLoadFailed(std::string_view id, std::string message) {
 }
 
 ModCatalog DiscoverModCatalog(const std::filesystem::path& mods_root, std::string_view game_version,
-                              uint32_t host_plugin_abi, std::span<const ModScriptContract> contracts) {
+                              uint32_t host_plugin_abi,
+                              std::span<const ModScriptContract> contracts) {
   ModCatalog catalog;
   catalog.mods_root = mods_root;
 
@@ -704,7 +758,8 @@ ModCatalog DiscoverModCatalog(const std::filesystem::path& mods_root, std::strin
   });
   catalog.packages.reserve(entries.size());
   for (const auto& entry : entries) {
-    catalog.packages.push_back(ParsePackage(entry.path(), game_version, host_plugin_abi, contracts));
+    catalog.packages.push_back(
+        ParsePackage(entry.path(), game_version, host_plugin_abi, contracts));
   }
   return catalog;
 }

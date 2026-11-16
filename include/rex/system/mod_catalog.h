@@ -71,6 +71,11 @@ struct ModPackage {
   uint32_t api_version = 0;
   std::vector<std::string> required_domains;
   std::filesystem::path entry_path;
+  // The optional version-2 [content] table. The title owns the kinds and the
+  // definition file's format; both are empty when the table is absent.
+  std::string content_kind;
+  std::string content_definition;
+  std::filesystem::path content_definition_path;
   uint32_t plugin_abi = 0;
   std::string min_game_version;
 

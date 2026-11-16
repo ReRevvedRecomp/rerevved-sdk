@@ -90,7 +90,7 @@ system::ModLoadoutApplyResult Runtime::ApplyModScriptLoadout(
         info.push_back(*mod);
     }
     for (auto& package : catalog.packages) {
-      if ((package.payload_kind == ModPayloadKind::kLua &&
+      if ((package.payload_kind != ModPayloadKind::kNative &&
            std::find(native_active.begin(), native_active.end(), package.id) ==
                native_active.end()) ||
           std::find(active_mod_script_ids_.begin(), active_mod_script_ids_.end(), package.id) !=
@@ -103,7 +103,7 @@ system::ModLoadoutApplyResult Runtime::ApplyModScriptLoadout(
       const auto& package = packages[order];
       if (persist)
         catalog.SetDesired(package.id, true, order);
-      if (package.payload_kind != ModPayloadKind::kLua) {
+      if (package.payload_kind == ModPayloadKind::kNative) {
         const auto active = std::find_if(info.begin(), info.end(),
                                          [&](const auto& mod) { return mod.id == package.id; });
         native_changed |= active == info.end() || active->version != package.version ||
@@ -117,24 +117,32 @@ system::ModLoadoutApplyResult Runtime::ApplyModScriptLoadout(
             {0, package.id + ": native payload replacement requires restart", {}});
         return failure;
       }
-      auto decoded = RunModScriptFile(package.mod_root, package.entry);
-      if (!decoded.ok) {
-        failure.diagnostics.push_back({0,
-                                       package.id + ": " + ToString(decoded.error.stage) + ": " +
-                                           package.entry + ": " + decoded.error.message,
-                                       package.entry_path});
-        return failure;
+      const bool lua = package.payload_kind == ModPayloadKind::kLua;
+      if (lua) {
+        auto decoded = RunModScriptFile(package.mod_root, package.entry);
+        if (!decoded.ok) {
+          failure.diagnostics.push_back({0,
+                                         package.id + ": " + ToString(decoded.error.stage) + ": " +
+                                             package.entry + ": " + decoded.error.message,
+                                         package.entry_path});
+          return failure;
+        }
+        values.push_back(std::move(decoded.value));
+        requests.push_back({package.id, package.entry, package.api, package.api_version,
+                            package.required_domains, values.back()});
       }
-      values.push_back(std::move(decoded.value));
-      requests.push_back({package.id, package.entry, package.api, package.api_version,
-                          package.required_domains, values.back()});
+      // A package without a payload has an empty API name, which no Lua package
+      // can have, followed by its content kind in place of a value tree.
       AppendString(canonical, package.id);
       AppendString(canonical, package.api);
       AppendWord(canonical, package.api_version);
       AppendWord(canonical, package.required_domains.size());
       for (const auto& domain : package.required_domains)
         AppendString(canonical, domain);
-      AppendValue(canonical, values.back());
+      if (lua)
+        AppendValue(canonical, values.back());
+      else
+        AppendString(canonical, package.content_kind);
       script_ids.push_back(package.id);
       states.push_back({package.id, order});
       info.push_back(package);
@@ -250,7 +258,7 @@ void DispatchModLaunch(Runtime& runtime, std::span<const ModPackage> packages,
     auto result = runtime.ApplyModScriptLoadout(packages, runtime.mod_order_ids(), false);
     if (!result.succeeded()) {
       for (const auto& package : packages) {
-        if (package.payload_kind != ModPayloadKind::kLua)
+        if (package.payload_kind == ModPayloadKind::kNative)
           continue;
         if (const auto* active = runtime.mod_catalog().Find(package.id); active && active->active)
           continue;
@@ -268,6 +276,10 @@ void DispatchModLaunch(Runtime& runtime, std::span<const ModPackage> packages,
     try {
       if (native) {
         launch_native(package);
+        continue;
+      }
+      if (package.payload_kind == ModPayloadKind::kNone) {
+        runtime.PrepareModScriptActivation(package.id, order).Commit();
         continue;
       }
       auto* host = runtime.mod_script_host();
