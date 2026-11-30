@@ -87,9 +87,9 @@ belong to the command.
 `rex/port_mapping.h` asks the home router to forward an outside UDP port to
 the server, so a host needs no router setup. `Open` starts a host thread and
 returns at once; `Current` reports the state, and while the port is open the
-public IPv4 address and outside port to put in an invite. `Close` removes
-the mapping and can wait a few seconds for the router. Nothing is sent before
-`Open`.
+public IPv4 address and outside port to put in an invite. `Close` asks the
+router to remove the mapping and can wait a few seconds for it. A router that
+ignores the request keeps the mapping. Nothing is sent before `Open`.
 
 The thread tries UPnP first by asking the default gateway itself: an SSDP
 search sent to the gateway and to the SSDP group, the gateway's description
@@ -110,12 +110,43 @@ so the port is never opened there.
 | `kNoNetwork` | No network connection with a default gateway. |
 | `kNoDiscovery` | Nothing answered, and the Windows service SSDP Discovery is disabled, which rules out the system's UPnP. |
 | `kNoRouter` | Nothing answered UPnP or NAT-PMP. `public_network` is set when a connected Windows network is Public, which hides the router from the system's UPnP only. |
-| `kPortsTaken` | Other mappings hold all ten outside ports. |
-| `kSharedAddress` | The router's outside address is private or shared by the provider, so a mapping cannot be reached; the mapping is removed. |
+| `kPortsTaken` | Other mappings hold every outside port the router was asked for (up to ten). |
+| `kSharedAddress` | The router's outside address is private or shared by the provider, so a mapping cannot be reached. The router is asked to remove the mapping. |
 | `kRefused` | The router answered and refused, or stopped renewing. |
 
 The log names the method, the ports and the failure, never the outside
 address.
+
+### Router check
+
+`rexglue online-probe [--port <1-65535>] [--timeout <1-120>] [--json]` checks
+whether the router opens a port. It opens the port as above under the label
+`Online game check` and waits until the port is open, the attempt fails, or the
+timeout passes. The port defaults to 30100 and the timeout to 20 seconds. The
+probe then asks the router to remove the mapping it made or reused, and prints
+the result. With `--json`, stdout holds exactly one line:
+
+```json
+{"state":"open","failure":"none","address":"203.0.113.7","port":30100,"public_network":false}
+```
+
+`state` is `open`, `failed` or `timeout`. `failure` is `none`, `no_network`,
+`no_discovery`, `no_router`, `ports_taken`, `shared_address` or `refused`,
+matching the table above. `address` is empty without a mapping, and `port` is
+the outside port or 0. If the router check cannot start at all, the result is
+`failed` with failure `none` and the error goes to stderr. Logs also go to
+stderr. Without `--json` the same facts print as short lines.
+
+Exit codes: 0 for `open`, 1 for `failed`, 2 for `timeout`. A command line
+usage error exits with CLI11's own code and prints no JSON. If `--log-file`
+cannot be opened, the command ends during logging setup, before any JSON.
+
+Only on Windows does stdout hold nothing but the result. On other platforms the
+early log sink writes to stdout until the command line is parsed, so a log line
+can come before the JSON.
+
+Do not run the probe while the game or `rexglue online-server` hosts on the
+same port.
 
 ## Hosting from the game
 

@@ -6,6 +6,7 @@ add_executable(rexglue
     ui/progress.cpp
     commands/codegen_command.cpp
     commands/init_command.cpp
+    commands/online_probe_command.cpp
     commands/relay_command.cpp
     commands/relay_invite_command.cpp
     commands/test_recompiler.cpp

@@ -46,6 +46,7 @@ add_executable(unit_tests
     core/online_server_test.cpp
     core/port_mapping_test.cpp
     core/port_mapping_upnp_test.cpp
+    rexglue/online_probe_test.cpp
     core/live_invite_test.cpp
     discord/discord_rpc_test.cpp
     core/stream_test.cpp
@@ -127,6 +128,7 @@ target_sources(unit_tests PRIVATE
     ${PROJECT_SOURCE_DIR}/src/ui/graphics_util.cpp
     ${PROJECT_SOURCE_DIR}/src/graphics/d3d12/frame_capture.cpp
     ${PROJECT_SOURCE_DIR}/src/graphics/d3d12/frame_input_draw_builder.cpp
+    ${PROJECT_SOURCE_DIR}/src/rexglue/commands/online_probe_command.cpp
     ${PROJECT_SOURCE_DIR}/src/rexglue/ui/ui.cpp
     ${PROJECT_SOURCE_DIR}/src/rexglue/ui/progress.cpp
 )
@@ -136,6 +138,7 @@ target_include_directories(unit_tests PRIVATE
     ${PROJECT_SOURCE_DIR}
     ${PROJECT_SOURCE_DIR}/src
     ${REXGLUE_ROOT}/thirdparty/renderdoc
+    ${REXGLUE_ROOT}/thirdparty/cli11/include
     ${CMAKE_CURRENT_SOURCE_DIR}
 )
 
