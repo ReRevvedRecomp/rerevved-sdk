@@ -9,6 +9,7 @@
 #include "cli_utils.h"
 #include "commands/codegen_command.h"
 #include "commands/init_command.h"
+#include "commands/online_probe_command.h"
 #include "commands/relay_command.h"
 #include "commands/relay_invite_command.h"
 #include "commands/test_recompiler.h"
@@ -85,6 +86,7 @@ int main(int argc, char** argv) {
   rexglue::cli::RegisterInit(app, ctx, pending);
   rexglue::cli::RegisterRelay(app, pending);
   rexglue::cli::RegisterRelayInvite(app, pending);
+  rexglue::cli::RegisterOnlineProbe(app, pending);
   rexglue::cli::RegisterRecompileTests(app, ctx, pending);
 
   rex::cvar::RegisterCliOptions(app);
