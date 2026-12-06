@@ -102,7 +102,7 @@ system::ModLoadoutApplyResult Runtime::ApplyModScriptLoadout(
     for (size_t order = 0; order < packages.size(); ++order) {
       const auto& package = packages[order];
       if (persist)
-        catalog.SetDesired(package.id, true, order);
+        catalog.SetDesired(package.id, true);
       if (package.payload_kind != ModPayloadKind::kLua) {
         const auto active = std::find_if(info.begin(), info.end(),
                                          [&](const auto& mod) { return mod.id == package.id; });

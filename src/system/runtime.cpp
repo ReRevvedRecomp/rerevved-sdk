@@ -429,8 +429,8 @@ void Runtime::ResolveModLoadout() {
   if (selection.IsValid()) {
     mod_order_ids_ = selection.requested_ids;
     active_mods_info_ = selection.packages;
-    for (size_t order = 0; order < selection.requested_ids.size(); ++order) {
-      mod_catalog_.SetDesired(selection.requested_ids[order], true, order);
+    for (const auto& id : selection.requested_ids) {
+      mod_catalog_.SetDesired(id, true);
     }
     return;
   }
@@ -504,8 +504,8 @@ system::ModLoadoutApplyResult Runtime::ApplyModLoadout(std::span<const std::stri
   for (const auto& package : mod_catalog_.packages) {
     mod_catalog_.SetDesired(package.id, false);
   }
-  for (size_t order = 0; order < mod_order_ids_.size(); ++order) {
-    mod_catalog_.SetDesired(mod_order_ids_[order], true, order);
+  for (const auto& id : mod_order_ids_) {
+    mod_catalog_.SetDesired(id, true);
   }
   restart_required_ = true;
   return result;
@@ -526,8 +526,8 @@ void Runtime::RescanModCatalog() {
   } else {
     mod_order_ids_.clear();
   }
-  for (size_t order = 0; order < mod_order_ids_.size(); ++order) {
-    mod_catalog_.SetDesired(mod_order_ids_[order], true, order);
+  for (const auto& id : mod_order_ids_) {
+    mod_catalog_.SetDesired(id, true);
   }
   for (const auto& active_mod : active_mod_states_) {
     mod_catalog_.SetActive(active_mod.id, true, active_mod.order);

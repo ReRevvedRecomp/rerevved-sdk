@@ -14,27 +14,13 @@ namespace rex::graphics::d3d12 {
 
 struct FrameInputCopyGeometry {
   std::array<float, 6> vertices;
-  uint32_t address = 0;
   bool present = false;
-  static bool Read(void* context, uint32_t address, std::span<uint8_t> destination) noexcept {
-    const auto& geometry = *static_cast<const FrameInputCopyGeometry*>(context);
-    if (!geometry.present || address < geometry.address ||
-        uint64_t(address - geometry.address) + destination.size() > sizeof(geometry.vertices)) {
-      return false;
-    }
-    std::memcpy(
-        destination.data(),
-        reinterpret_cast<const uint8_t*>(geometry.vertices.data()) + (address - geometry.address),
-        destination.size());
-    return true;
-  }
 };
 
 namespace {
 
-// The selected clear resolve is the only clear combination owned by this
-// prepared boundary. Keep the values here beside the planner so a later
-// control bit cannot accidentally widen the admission surface.
+// Only the selected clear resolve is admitted as complete CPU input. Keep the
+// values beside the planner so a later control bit cannot widen admission.
 constexpr uint32_t kPreparedMainSurfaceInfo = 0x0A010280U;
 constexpr uint32_t kPreparedMainColorInfo = 0U;
 constexpr uint32_t kPreparedMainDepthInfo = 0x00000530U;
@@ -84,12 +70,12 @@ bool IsPreparedMainClear(const RegisterFile& registers, const FrameInputCopyGeom
 
 }  // namespace
 
-// CPU-only value preparation shared by both observer boundaries. The reader
-// must guard CPU accessibility and GPU ownership, as it does for draw inputs.
+// CPU-only value preparation for the copy observer view. The reader must
+// guard CPU accessibility and GPU ownership, as it does for draw inputs.
 inline void PrepareFrameInputCopyPlan(diagnostic::DrawCaptureFrameInputCopyView& copy,
                                       const RegisterFile& registers, rex::memory::Memory& memory,
                                       uint32_t scale_x, uint32_t scale_y, bool fixed_16_truncated,
-                                      FrameInputCopyGeometry& geometry, bool prepared = true) {
+                                      FrameInputCopyGeometry& geometry) {
   using diagnostic::DrawCaptureReason;
   copy.cpu_data_complete = false;
   copy.unavailable_reason = DrawCaptureReason::kTextureSource;
@@ -117,9 +103,6 @@ inline void PrepareFrameInputCopyPlan(diagnostic::DrawCaptureFrameInputCopyView&
   }
   const bool supported_input = control.copy_src_select <= xenos::kMaxColorRenderTargets &&
                                surface.surface_pitch >= 8 && scale_x && scale_y;
-  if (prepared && !supported_input) {
-    return;
-  }
   if (fetch.type != xenos::FetchConstantType::kVertex || fetch.size != 6 || address > UINT32_MAX ||
       physical_address > SharedMemory::kBufferSize ||
       copy.source_geometry.size > uint64_t(SharedMemory::kBufferSize) - physical_address) {
@@ -134,30 +117,17 @@ inline void PrepareFrameInputCopyPlan(diagnostic::DrawCaptureFrameInputCopyView&
   std::array<float, 6> vertices;
   std::memcpy(vertices.data(), vertex_bytes.data(), vertex_bytes.size());
   geometry.vertices = vertices;
-  geometry.address = copy.source_geometry.physical_address;
   geometry.present = true;
   bool finite_vertices = true;
   for (auto& vertex : vertices) {
     vertex = xenos::GpuSwap(vertex, fetch.endian);
     finite_vertices &= std::isfinite(vertex);
-    if (prepared && !finite_vertices) {
-      copy.unavailable_reason = DrawCaptureReason::kVertexFetch;
-      return;
-    }
   }
   const bool nondegenerate_vertices = !(vertices[0] == vertices[2] && vertices[0] == vertices[4]) &&
                                       !(vertices[1] == vertices[3] && vertices[1] == vertices[5]);
-  if (prepared && !nondegenerate_vertices) {
-    copy.unavailable_reason = DrawCaptureReason::kNoEffect;
-    return;
-  }
   draw_util::Scissor scissor;
   draw_util::GetScissor(registers, scissor, false);
   const bool nonempty_scissor = scissor.extent[0] && scissor.extent[1];
-  if (prepared && !nonempty_scissor) {
-    copy.unavailable_reason = DrawCaptureReason::kNoEffect;
-    return;
-  }
   const auto destination = registers.Get<reg::RB_COPY_DEST_INFO>();
   const auto destination_pitch = registers.Get<reg::RB_COPY_DEST_PITCH>();
   // Bound the signed 32-bit tiled-offset arithmetic before planning.
@@ -169,19 +139,11 @@ inline void PrepareFrameInputCopyPlan(diagnostic::DrawCaptureFrameInputCopyView&
       surface.surface_pitch <= xenos::kMaxResolveSize &&
       uint64_t(scissor.offset[0]) + scissor.extent[0] <= xenos::kMaxResolveSize &&
       uint64_t(scissor.offset[1]) + scissor.extent[1] <= xenos::kMaxResolveSize;
-  if (prepared && !supported_destination) {
-    return;
-  }
   const bool is_depth = control.copy_src_select >= xenos::kMaxColorRenderTargets;
   const auto format =
       is_depth ? DepthRenderTargetToTextureFormat(registers.Get<reg::RB_DEPTH_INFO>().depth_format)
                : xenos::TextureFormat(destination.copy_dest_format);
   const auto* format_info = FormatInfo::Get(format);
-  if (prepared && (!format_info->bits_per_pixel ||
-                   (!is_depth && format_info->type != FormatType::kResolvable))) {
-    copy.unavailable_reason = DrawCaptureReason::kTextureFormat;
-    return;
-  }
   // ResolveInfo adds the destination base in uint32_t. Plan relative to zero
   // first so an overflowing guest destination never enters its assertions.
   RegisterFile planning_registers = registers;
@@ -222,8 +184,8 @@ inline void PrepareFrameInputCopyPlan(diagnostic::DrawCaptureFrameInputCopyView&
   if (!supported_input || !finite_vertices || !nondegenerate_vertices || !nonempty_scissor ||
       !supported_destination ||
       (clear_requested && !IsPreparedMainClear(registers, geometry, copy, fetch))) {
-    // Prepared extraction admits only supported CPU input and the selected
-    // clear state; other clear combinations remain incomplete.
+    // Only supported CPU input and the selected clear state are complete;
+    // other clear combinations remain incomplete.
     return;
   }
   copy.cpu_data_complete = true;

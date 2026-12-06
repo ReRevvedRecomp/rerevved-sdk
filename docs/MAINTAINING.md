@@ -34,39 +34,3 @@ The release and nightly workflows publish only in
 not publish from upstream-style `v*` tags. Creating a project tag or release
 requires explicit owner approval. Consumer locks identify the exact accepted SDK
 commit and installed version.
-
-## ReXApp lifecycle and overlays
-
-See [ReXApp lifecycle and
-overlays](runtime-integration.md#rexapp-lifecycle-and-overlays).
-
-## Overlay settings, skin and FPS counter
-
-See [Overlay settings, skin and FPS
-counter](runtime-integration.md#overlay-settings-skin-and-fps-counter).
-
-## Host session data and notifications
-
-See [Host session data and
-notifications](runtime-integration.md#host-session-data-and-notifications).
-
-## Detached video delegate
-
-See [Detached video delegate](runtime-integration.md#detached-video-delegate).
-
-## Physical write notices
-
-See [Physical write notices](runtime-integration.md#physical-write-notices).
-
-## Lua package runtime
-
-See [Lua package runtime](runtime-integration.md#lua-package-runtime).
-
-## Frame-input diagnostics
-
-See [Frame-input diagnostics](frame-input.md).
-
-## Guest output frame timing
-
-See [Guest output frame
-timing](runtime-integration.md#guest-output-frame-timing).

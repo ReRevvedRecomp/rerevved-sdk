@@ -644,10 +644,9 @@ ModPackage* ModCatalog::Find(std::string_view id) {
   return it == packages.end() ? nullptr : &*it;
 }
 
-void ModCatalog::SetDesired(std::string_view id, bool desired_state, std::optional<size_t> order) {
+void ModCatalog::SetDesired(std::string_view id, bool desired_state) {
   if (auto* package = Find(id)) {
     package->desired = desired_state;
-    package->desired_order = desired_state ? order : std::nullopt;
   }
 }
 

@@ -165,7 +165,6 @@ class Runtime {
   const std::filesystem::path& base_user_data_root() const { return base_user_data_root_; }
   // The active profile root (P).
   const std::filesystem::path& user_data_root() const { return user_data_root_; }
-  const std::filesystem::path& active_user_data_root() const { return user_data_root_; }
   const std::filesystem::path& update_data_root() const { return update_data_root_; }
   const std::filesystem::path& cache_root() const { return cache_root_; }
   const std::filesystem::path& metadata_root() const { return metadata_root_; }

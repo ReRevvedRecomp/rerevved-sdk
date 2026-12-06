@@ -17,7 +17,6 @@
 namespace rex::system {
 
 inline constexpr std::string_view kAssetOverlayOrderFileName = "asset_order.txt";
-inline constexpr std::string_view kAssetOverlayDefaultOrderFileName = "default_asset_order.txt";
 
 struct AssetOverlayLoadoutEntry {
   std::string id;

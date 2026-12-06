@@ -766,66 +766,6 @@ std::optional<size_t> FindXexpEntry(FileReader& reader, const std::vector<StfsEn
   return std::nullopt;
 }
 
-/// Extract the update to `update_dir`, preserving layout; copy its XEX delta to
-/// `<xexp_dir>/default.xexp` and retain it in the tree. Separate roots prevent
-/// base overwrite; return file count or 0 on failure.
-uint32_t ExtractTitleUpdateTo(const std::filesystem::path& tu_path,
-                              const std::filesystem::path& xexp_dir,
-                              const std::filesystem::path& update_dir) {
-  FileReader reader(tu_path);
-  if (!reader.ok()) {
-    REXLOG_ERROR("Failed to open TU: {}", tu_path.string());
-    return 0;
-  }
-
-  auto info = ParseStfsInfo(reader);
-  if (!info) {
-    REXLOG_ERROR("Not a valid LIVE/CON/PIRS package: {}", tu_path.string());
-    return 0;
-  }
-
-  auto entries = ParseStfsFileTable(reader, *info);
-  if (entries.empty()) {
-    REXLOG_ERROR("No entries found in TU: {}", tu_path.string());
-    return 0;
-  }
-  REXLOG_INFO("TU has {} entries", entries.size());
-
-  std::string xexp_data;
-  auto xexp_index = FindXexpEntry(reader, entries, *info, xexp_data);
-  if (!xexp_index) {
-    REXLOG_ERROR("No XEX delta patch (XEX2) found inside {}", tu_path.string());
-    return 0;
-  }
-  REXLOG_INFO("TU delta patch: '{}' ({} bytes)", entries[*xexp_index].name, xexp_data.size());
-
-  std::filesystem::create_directories(update_dir);
-  auto result = ExtractStfsTree(reader, entries, *info, update_dir, nullptr);
-  if (!result.complete) {
-    REXLOG_ERROR("TU extraction incomplete ({} files written before failure)", result.files);
-    return 0;
-  }
-  REXLOG_INFO("TU extracted: {} files to {}", result.files, update_dir.string());
-
-  std::filesystem::create_directories(xexp_dir);
-  auto xexp_path = xexp_dir / "default.xexp";
-  {
-    std::ofstream ofs(xexp_path, std::ios::binary);
-    if (!ofs) {
-      REXLOG_ERROR("Cannot write {}", xexp_path.string());
-      return 0;
-    }
-    ofs.write(xexp_data.data(), static_cast<std::streamsize>(xexp_data.size()));
-    if (!ofs) {
-      REXLOG_ERROR("Failed writing {}", xexp_path.string());
-      return 0;
-    }
-  }
-  REXLOG_INFO("Delta patch copied to {}", xexp_path.string());
-
-  return result.files;
-}
-
 enum class SiblingTitleUpdateStatus {
   kSuccess,
   kHashMismatch,
@@ -1124,21 +1064,9 @@ static bool IsGameDataValid(std::string_view game_data_root,
 // Title update helper
 // =============================================================================
 
-/// Where the title update's files are extracted, to be mounted as the
-/// `update:` device. Honours an update_data_root the user has already
-/// configured; otherwise defaults to `update` next to the executable.
-static std::filesystem::path ResolveUpdateDir() {
-  std::string udr = REXCVAR_GET(update_data_root);
-  if (!udr.empty()) {
-    return std::filesystem::path(udr);
-  }
-  return rex::filesystem::GetExecutableFolder() / "update";
-}
-
 static bool ProcessTitleUpdate(const std::filesystem::path& dir,
                                const GameDataSelectorSettings& settings) {
   auto xexp_path = dir / "default.xexp";
-  auto update_dir = ResolveUpdateDir();
 
   // The loader applies raw sibling patches without an update: device or STFS
   // package.
@@ -1229,105 +1157,18 @@ static bool ProcessTitleUpdate(const std::filesystem::path& dir,
     }
   }
 
-  // Without patching, the loader still sees sibling default.xexp: remove it but
-  // preserve the extracted update tree.
-  if (settings.title_update_sha256.empty()) {
-    if (std::filesystem::is_regular_file(xexp_path)) {
-      std::error_code ec;
-      std::filesystem::remove(xexp_path, ec);
-      if (ec) {
-        REXLOG_WARN("This build needs no title update, but {} could not be removed: {}",
-                    xexp_path.string(), ec.message());
-      } else {
-        REXLOG_INFO("Removed stale {} (this build needs no title update)", xexp_path.string());
-      }
-    }
-    return true;
-  }
-
-  // The update: device needs the extracted update tree even when default.xexp exists.
-  if (std::filesystem::is_regular_file(xexp_path) && std::filesystem::is_directory(update_dir)) {
-    REXLOG_INFO("default.xexp and the extracted update at {} are both present, skipping TU prompt",
-                update_dir.string());
-    REXCVAR_SET(update_data_root, update_dir.string());
-    return true;
-  }
-
-  // Reuse the patch in the extracted update tree if available, so the user
-  // does not need to select the package again.
-  {
-    auto src = update_dir / "default.xexp";
-    if (std::filesystem::is_regular_file(src)) {
-      std::error_code ec;
-      std::filesystem::copy_file(src, xexp_path, std::filesystem::copy_options::overwrite_existing,
-                                 ec);
-      if (ec) {
-        REXLOG_ERROR("Failed to copy {} to {}: {}", src.string(), xexp_path.string(), ec.message());
-        // Fall through to the prompt rather than failing outright.
-      } else {
-        REXLOG_INFO("Restored default.xexp from the extracted update at {}", update_dir.string());
-        REXCVAR_SET(update_data_root, update_dir.string());
-        return true;
-      }
+  // Without patching, the loader still sees sibling default.xexp: remove it.
+  if (std::filesystem::is_regular_file(xexp_path)) {
+    std::error_code ec;
+    std::filesystem::remove(xexp_path, ec);
+    if (ec) {
+      REXLOG_WARN("This build needs no title update, but {} could not be removed: {}",
+                  xexp_path.string(), ec.message());
     } else {
-      REXLOG_INFO("No extracted update at {}, prompting for the title update package",
-                  update_dir.string());
+      REXLOG_INFO("Removed stale {} (this build needs no title update)", xexp_path.string());
     }
   }
-
-  // An invalid selection returns to the prompt without changing the game files.
-  std::string msg =
-      "This build of the game requires the official title update to "
-      "continue.\n\n"
-      "Select the game's title update package file.";
-
-  while (true) {
-    const char* const tu_buttons[] = {"Browse...", "Quit"};
-    int btn = ShowInfoBox("Title Update Required", msg, tu_buttons);
-    if (btn != 0)
-      return false;
-
-    std::vector<SDL_DialogFileFilter> tu_filters = {{"All files", "*"}};
-    std::string selected;
-    if (!RunFileDialog(selected, tu_filters)) {
-      // Cancelling the file dialog returns to the prompt, where "Quit" is the
-      // way out.
-      continue;
-    }
-
-    // title_update_sha256 is non-empty here; an empty hash returns above.
-    std::string actual = rex::crypto::sha256_file(selected);
-    if (!HexEqual(actual, settings.title_update_sha256)) {
-      REXLOG_ERROR("TU SHA-256 mismatch: expected={}, actual={}", settings.title_update_sha256,
-                   actual);
-      ShowErrorBox("SHA-256 Mismatch",
-                   "The selected title update does not match the expected "
-                   "hash.\n\n"
-                   "Please select the correct file.");
-      continue;
-    }
-
-    REXLOG_INFO("Extracting title update from {}...", selected);
-    uint32_t tu_count = ExtractTitleUpdateTo(std::filesystem::path(selected), dir, update_dir);
-    if (tu_count == 0) {
-      ShowErrorBox("Extraction Failed",
-                   "Failed to extract the title update.\n\n"
-                   "The file may be damaged or not a valid title update "
-                   "package.");
-      continue;
-    }
-
-    if (!std::filesystem::is_regular_file(xexp_path)) {
-      ShowErrorBox("Validation Failed", "The title update did not produce a valid default.xexp.");
-      continue;
-    }
-
-    REXLOG_INFO("Title update extracted: {} files", tu_count);
-    // The extracted tree is what gets mounted as update:; record it so the
-    // caller persists it alongside game_data_root.
-    REXCVAR_SET(update_data_root, update_dir.string());
-    return true;
-  }
+  return true;
 }
 
 // =============================================================================

@@ -24,8 +24,8 @@ set(REXSYSTEM_SOURCES
     guest_path.cpp
     game_data_selector.cpp
 
-    # Shared CPU-side Xenos command decoding and register ownership. These
-    # sources belong to the runtime so CPU consumers need no GPU plugin.
+    # Shared Xenos command decoding and register ownership. These sources
+    # belong to the runtime, not the GPU plugin.
     ${REXGLUE_ROOT}/src/graphics/command_processor.cpp
     ${REXGLUE_ROOT}/src/graphics/register_file.cpp
     ${REXGLUE_ROOT}/src/graphics/registers.cpp

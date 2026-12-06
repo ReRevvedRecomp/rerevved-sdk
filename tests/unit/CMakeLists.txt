@@ -18,10 +18,10 @@ add_executable(unit_tests
     graphics/command_processor_swap_test.cpp
     graphics/swap_presentation_test.cpp
     graphics/host_gpu_loss_test.cpp
-    graphics/prepared_resource_input_test.cpp
-    graphics/frame_input_costs_test.cpp
     graphics/frame_input_buffer_versions_test.cpp
-    graphics/frame_input_native_sources_test.cpp
+    graphics/frame_input_copy_plan_test.cpp
+    graphics/frame_input_draw_builder_test.cpp
+    graphics/texture_active_binding_test.cpp
     graphics/shared_memory_test.cpp
     graphics/texture_memory_version_test.cpp
     graphics/draw_resolution_scale_test.cpp
@@ -77,7 +77,6 @@ add_executable(unit_tests
     graphics/diagnostic_util_test.cpp
     graphics/diagnostic_draw_capture_test.cpp
     graphics/diagnostic_frame_capture_test.cpp
-    graphics/xenos_fence_trace_test.cpp
     input/input_assignment_test.cpp
     input/mnk_input_driver_test.cpp
     input/sdl_input_driver_test.cpp
@@ -89,15 +88,7 @@ add_executable(unit_tests
 if(WIN32 AND REXGLUE_USE_D3D12)
     target_sources(unit_tests PRIVATE
         ui/d3d12_presenter_test.cpp
-        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/dxbc.cpp
-        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/dxbc_translator.cpp
-        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/dxbc_translator_alu.cpp
-        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/dxbc_translator_fetch.cpp
-        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/dxbc_translator_memexport.cpp
-        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/dxbc_translator_om.cpp
-        ${PROJECT_SOURCE_DIR}/thirdparty/dxbc/DXBCChecksum.cpp
     )
-    target_compile_definitions(unit_tests PRIVATE REX_TEST_DXBC_TRANSLATION=1)
     target_link_libraries(unit_tests PRIVATE d3d12)
 endif()
 
@@ -152,48 +143,6 @@ target_link_libraries(unit_tests PRIVATE
 )
 if(WIN32)
     target_link_libraries(unit_tests PRIVATE ws2_32)
-endif()
-
-if(WIN32 AND REXGLUE_USE_D3D12)
-    # Private bridge archive for the title's isolated prepared-input proof.
-    # It keeps the SDK's analyzed shader, texture and guard objects behind the
-    # test boundary without exporting them through the runtime package.
-    add_library(prepared_frame_input_test_support STATIC
-        graphics/prepared_frame_input_test_support.cpp
-        ${PROJECT_SOURCE_DIR}/src/graphics/d3d12/frame_input_draw_builder.cpp
-        ${PROJECT_SOURCE_DIR}/src/graphics/d3d12/frame_input_sampler.cpp
-        ${PROJECT_SOURCE_DIR}/src/graphics/graphics_system.cpp
-        ${PROJECT_SOURCE_DIR}/src/graphics/sampler_info.cpp
-        ${PROJECT_SOURCE_DIR}/src/graphics/diagnostic_util.cpp
-        ${PROJECT_SOURCE_DIR}/src/graphics/flags.cpp
-        ${PROJECT_SOURCE_DIR}/src/graphics/shared_memory.cpp
-        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/texture/cache.cpp
-        ${PROJECT_SOURCE_DIR}/src/graphics/format/ucode.cpp
-        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/shader.cpp
-        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/translator.cpp
-        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/translator_disasm.cpp
-        ${PROJECT_SOURCE_DIR}/src/graphics/util/draw.cpp
-        ${PROJECT_SOURCE_DIR}/src/ui/graphics_util.cpp
-        ${PROJECT_SOURCE_DIR}/src/graphics/d3d12/frame_capture.cpp
-        ${PROJECT_SOURCE_DIR}/src/graphics/pipeline/shader/dxbc.cpp
-    )
-    target_compile_definitions(prepared_frame_input_test_support PRIVATE REX_TEST_DXBC_TRANSLATION=1)
-    target_include_directories(prepared_frame_input_test_support PRIVATE
-        ${PROJECT_SOURCE_DIR}/include
-        ${PROJECT_SOURCE_DIR}
-        ${PROJECT_SOURCE_DIR}/src
-        ${REXGLUE_ROOT}/thirdparty/renderdoc
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    target_link_libraries(prepared_frame_input_test_support PRIVATE
-        rexcodegen
-        rexruntime
-        d3d12
-    )
-    if(WIN32)
-        target_link_libraries(prepared_frame_input_test_support PRIVATE ws2_32)
-    endif()
-    target_link_libraries(unit_tests PRIVATE prepared_frame_input_test_support)
 endif()
 
 add_executable(mod_plugin_tests

@@ -28,13 +28,10 @@
 
 #include "frame_capture.h"
 #include "frame_input_copy_plan.h"
-#include "frame_input_costs.h"
 #include "frame_input_draw_builder.h"
 #include "../frame_input_buffer_versions.h"
-#include "../frame_input_native_sources.h"
 #include "../frame_input_swap_view.h"
 
-#include <rex/graphics/xenos_fence_trace.h>
 #include <rex/graphics/d3d12/graphics_system.h>
 #include <rex/graphics/d3d12/shader.h>
 #include <rex/graphics/flags.h>
@@ -89,10 +86,6 @@ REXCVAR_DEFINE_BOOL(d3d12_async_swap_submission, true, "GPU/D3D12",
                     "(the presenter's queue operations are ordered through the same thread)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
-REXCVAR_DEFINE_STRING(d3d12_capture_swap_texture, "", "GPU/D3D12",
-                      "One-shot path for a raw pre-gamma swap texture capture")
-    .lifecycle(rex::cvar::Lifecycle::kHotReload);
-
 REXCVAR_DEFINE_STRING(d3d12_capture_draw, "", "GPU/D3D12",
                       "Output directory for a one-shot Xenos draw snapshot")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -101,109 +94,11 @@ REXCVAR_DEFINE_STRING(d3d12_capture_frame, "", "GPU/D3D12",
                       "Output directory for one complete Xenos frame RenderDoc capture")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
-bool& FLAGS_d3d12_frame_input_costs_storage_() {
-  static bool storage = false;
-  return storage;
-}
-static auto frame_input_costs_registrar = rex::cvar::FlagRegistrar(
-    {.name = "d3d12_frame_input_costs",
-     .type = rex::cvar::FlagType::Boolean,
-     .category = "GPU/D3D12",
-     .description = "Log bounded frame-input preparation, callback and guest-read costs",
-     .setter =
-         [](std::string_view value) {
-           FLAGS_d3d12_frame_input_costs_storage_() = rex::string::from_string<bool>(value, false);
-           return true;
-         },
-     .getter = [] { return FLAGS_d3d12_frame_input_costs_storage_() ? "true" : "false"; },
-     .command_callback = [](std::string_view) {},
-     .lifecycle = rex::cvar::Lifecycle::kInitOnly,
-     .constraints = {},
-     .default_value = "false",
-     .is_debug_only = false},
-    rex::cvar::Audience::kAdvanced, rex::cvar::Persistence::kSessionOnly);
-#if defined(REX_INTERNAL_D3D12_TEXTURE_FIXTURE)
-#include "../../../tests/internal_d3d12_texture_fixture/receipt.h"
-#endif
-
 namespace rex::graphics::d3d12 {
 
 namespace {
 
 constexpr uint64_t kLiveFrameMaxReadbackBytes = UINT64_C(512) * 1024 * 1024;
-
-thread_local FrameInputCosts frame_input_costs;
-
-void LogFrameInputCosts(const std::optional<FrameInputCosts::Report>& report) noexcept {
-  if (!report) {
-    return;
-  }
-  using Stage = FrameInputCosts::Stage;
-  using Texture = FrameInputCosts::Texture;
-  const char* reason = "window";
-  switch (report->reason) {
-    case FrameInputCosts::Reason::kWindow:
-      break;
-    case FrameInputCosts::Reason::kDetached:
-      reason = "detached";
-      break;
-    case FrameInputCosts::Reason::kReplaced:
-      reason = "replaced";
-      break;
-    case FrameInputCosts::Reason::kFailed:
-      reason = "failed";
-      break;
-    case FrameInputCosts::Reason::kShutdown:
-      reason = "shutdown";
-      break;
-  }
-  const auto milliseconds = [&](Stage stage) {
-    return double(report->timing(stage).nanoseconds) / 1000000.0;
-  };
-  try {
-    // Shader/texture preparation is nested in SDK time. Guest reads are nested
-    // in observer time, including native work performed during OnSwap.
-    REXGPU_INFO(
-        "Frame input costs: stream={} observer={} reason={} frames={} first_frame={} last_frame={} "
-        "first_submission={} last_submission={} draws={} copies={} begins={} swaps={} ends={} "
-        "draw_sdk_ms={:.3f} shader_ms={:.3f} texture_views_ms={:.3f} draw_callback_ms={:.3f} "
-        "copy_sdk_ms={:.3f} copy_callback_ms={:.3f} begin_callback_ms={:.3f} "
-        "swap_callback_ms={:.3f} end_callback_ms={:.3f} guest_read_ms={:.3f} reads={} "
-        "requested_bytes={} copied_bytes={} read_failures={} callback_failures={} "
-        "texture_unavailable={} texture_not_required={} texture_gpu={} texture_current={} "
-        "texture_stale={} texture_missing={}",
-        report->stream, report->observer, reason, report->completed_frames, report->first_frame,
-        report->last_frame, report->first_submission, report->last_submission,
-        report->timing(Stage::kDrawTotal).calls, report->timing(Stage::kCopyTotal).calls,
-        report->timing(Stage::kBeginCallback).calls, report->timing(Stage::kSwapCallback).calls,
-        report->timing(Stage::kEndCallback).calls,
-        milliseconds(Stage::kDrawTotal) - milliseconds(Stage::kDrawCallback),
-        milliseconds(Stage::kDrawShader), milliseconds(Stage::kDrawTextures),
-        milliseconds(Stage::kDrawCallback),
-        milliseconds(Stage::kCopyTotal) - milliseconds(Stage::kCopyCallback),
-        milliseconds(Stage::kCopyCallback), milliseconds(Stage::kBeginCallback),
-        milliseconds(Stage::kSwapCallback), milliseconds(Stage::kEndCallback),
-        milliseconds(Stage::kGuestRead), report->read_requests, report->requested_bytes,
-        report->copied_bytes, report->read_requests - report->read_successes,
-        report->callback_failures, report->texture(Texture::kUnavailable),
-        report->texture(Texture::kNotRequired), report->texture(Texture::kGpuWritten),
-        report->texture(Texture::kCurrent), report->texture(Texture::kStale),
-        report->texture(Texture::kMissing));
-  } catch (...) {
-    // Logging is auxiliary and must not change PM4 execution or callback results.
-  }
-}
-
-template <typename Callback>
-bool ObserveFrameInputCallback(FrameInputCosts* costs, FrameInputCosts::Stage stage,
-                               Callback&& callback) {
-  FrameInputCostScope scope(costs, stage);
-  const bool succeeded = callback();
-  if (costs && !succeeded) {
-    costs->CallbackFailed();
-  }
-  return succeeded;
-}
 
 bool CreateDiagnosticCaptureParent(const std::filesystem::path& path, const char* name) {
   const std::filesystem::path parent = path.parent_path();
@@ -375,59 +270,6 @@ bool D3D12CommandProcessor::CheckAsyncSubmissionError() {
     FailLiveFrameCapture("submission_signal_failure");
   }
   return false;
-}
-
-void D3D12CommandProcessor::ArmTextureLoadScratchCapture(const std::filesystem::path& path) {
-  texture_load_scratch_capture_armed_ = true;
-  texture_load_scratch_capture_path_ = path;
-  texture_load_scratch_capture_buffer_.Reset();
-  texture_load_scratch_capture_size_ = 0;
-  texture_load_scratch_capture_submission_ = 0;
-}
-
-void D3D12CommandProcessor::CaptureTextureLoadScratch(ID3D12Resource* buffer, uint32_t size) {
-  if (!texture_load_scratch_capture_armed_) {
-    return;
-  }
-  texture_load_scratch_capture_armed_ = false;
-  D3D12_RESOURCE_DESC capture_buffer_desc;
-  ui::d3d12::util::FillBufferResourceDesc(capture_buffer_desc, size, D3D12_RESOURCE_FLAG_NONE);
-  ID3D12Device* device = GetD3D12Provider().GetDevice();
-  if (FAILED(device->CreateCommittedResource(
-          &ui::d3d12::util::kHeapPropertiesReadback, D3D12_HEAP_FLAG_NONE, &capture_buffer_desc,
-          D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-          IID_PPV_ARGS(&texture_load_scratch_capture_buffer_)))) {
-    REXGPU_ERROR("Failed to create the texture-load scratch capture buffer");
-    return;
-  }
-  texture_load_scratch_capture_size_ = size;
-  deferred_command_list_.D3DCopyBufferRegion(texture_load_scratch_capture_buffer_.Get(), 0, buffer,
-                                             0, size);
-  texture_load_scratch_capture_submission_ = submission_current_;
-}
-
-std::filesystem::path D3D12CommandProcessor::GetSwapTextureCapturePath() const {
-  std::string path = REXCVAR_GET(d3d12_capture_swap_texture);
-  return path.empty() ? std::filesystem::path() : rex::to_path(path);
-}
-
-ID3D12Resource* D3D12CommandProcessor::RequestDiagnosticBufferCapture(
-    const std::filesystem::path& path, uint32_t size) {
-  if (path.empty() || !size) {
-    return nullptr;
-  }
-  D3D12_RESOURCE_DESC buffer_desc;
-  ui::d3d12::util::FillBufferResourceDesc(buffer_desc, size, D3D12_RESOURCE_FLAG_NONE);
-  DiagnosticBufferCapture capture{path, nullptr, size, submission_current_};
-  ID3D12Device* device = GetD3D12Provider().GetDevice();
-  if (FAILED(device->CreateCommittedResource(
-          &ui::d3d12::util::kHeapPropertiesReadback, D3D12_HEAP_FLAG_NONE, &buffer_desc,
-          D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&capture.buffer)))) {
-    REXGPU_ERROR("Failed to create a diagnostic readback buffer");
-    return nullptr;
-  }
-  diagnostic_buffer_captures_.push_back(std::move(capture));
-  return diagnostic_buffer_captures_.back().buffer.Get();
 }
 
 void D3D12CommandProcessor::PollDrawCaptureArmMarker() {
@@ -2288,23 +2130,8 @@ bool D3D12CommandProcessor::SetupContext() {
 }
 
 void D3D12CommandProcessor::ShutdownContext() {
-#if defined(REX_INTERNAL_D3D12_TEXTURE_FIXTURE)
-  fixture::TraceLifecycle(this, 3);
-#endif
   // Retire CPU watches even if draining the GPU queue fails below.
   frame_input_buffer_versions_.reset();
-  // The native sideband holds references to both owners. Retire it at the
-  // same boundary, before either the queue-drain early return or shared memory
-  // teardown can invalidate those references.
-  frame_input_native_sources_.reset();
-  frame_input_native_source_rejections_.reset();
-  frame_input_native_sources_failed_ = false;
-  frame_input_native_source_address_ = frame_input_native_source_length_ = 0;
-  frame_input_native_source_generation_ = 0;
-  if (frame_input_costs.ForOwner(this)) {
-    LogFrameInputCosts(frame_input_costs.Flush(FrameInputCosts::Reason::kShutdown));
-    (void)frame_input_costs.Bind(false, nullptr, 0);
-  }
   ID3D12Device* device = GetD3D12Provider().GetDevice();
   FailPendingDrawCaptureMailbox();
   FailLiveFrameCapture("shutdown_before_completed_swap");
@@ -2451,7 +2278,6 @@ void D3D12CommandProcessor::ShutdownContext() {
   frame_input_observer_token_ = {};
   frame_input_next_event_id_ = 1;
   frame_input_frame_open_ = false;
-  frame_input_prepared_draws_ = false;
   frame_input_guest_memory_dirty_ranges_.clear();
   frame_input_guest_memory_dirty_all_ = false;
 
@@ -2601,61 +2427,6 @@ void D3D12CommandProcessor::OnGammaRampPWLValueWritten() {
   gamma_ramp_pwl_up_to_date_ = false;
 }
 
-void D3D12CommandProcessor::OnSwapDecoded(uint32_t frontbuffer_ptr, uint32_t width,
-                                          uint32_t height) {
-  frame_input_pending_swap_ = {};
-  std::shared_ptr<diagnostic::DrawCaptureMailbox> mailbox;
-  try {
-    mailbox = diagnostic::GetDrawCaptureMailbox();
-    const auto token = mailbox->GetFrameInputObserverToken();
-    if (!mailbox->HasFrameInputPreparedSwapObserver(token)) {
-      return;
-    }
-    // Pin the selected observer even if optional setup fails. Original issue
-    // must not deliver this terminal to a replacement or fall back to legacy.
-    frame_input_pending_swap_ = {token, 0, frame_current_, submission_current_, true};
-    RefreshFrameInputObserver();
-    frame_input_pending_swap_.id = frame_input_next_event_id_++;
-    DispatchFrameInputSwap(frame_input_pending_swap_.frame, frame_input_pending_swap_.submission,
-                           frontbuffer_ptr, width, height, &frame_input_pending_swap_, true);
-  } catch (...) {
-    // A missed prepared terminal cannot leave input spanning that boundary.
-    // Cleanup stays optional; original issue and packet progress continue.
-    if (frame_input_pending_swap_.prepared) {
-      if (!frame_input_pending_swap_.id) {
-        frame_input_pending_swap_.id = frame_input_next_event_id_++;
-      }
-      if (mailbox && frame_input_frame_open_) {
-        // Empty state spans expose unavailable final state for failure
-        // attribution. This prospective view cannot form a complete graph.
-        diagnostic::DrawCaptureFrameInputSwapView unavailable;
-        unavailable.id = frame_input_pending_swap_.id;
-        unavailable.frame = frame_input_pending_swap_.frame;
-        unavailable.submission = frame_input_pending_swap_.submission;
-        unavailable.frontbuffer_ptr = frontbuffer_ptr;
-        unavailable.frontbuffer_width = width;
-        unavailable.frontbuffer_height = height;
-        try {
-          mailbox->DispatchFrameInputPreparedSwap(frame_input_pending_swap_.token, unavailable);
-        } catch (...) {}
-      }
-      try {
-        if (mailbox) {
-          mailbox->UnregisterFrameInputObserver(frame_input_pending_swap_.token);
-        }
-      } catch (...) {}
-    }
-    frame_input_frame_open_ = false;
-    frame_input_guest_memory_dirty_ranges_.clear();
-    frame_input_guest_memory_dirty_all_ = false;
-    try {
-      if (frame_input_buffer_versions_) {
-        frame_input_buffer_versions_->Reset();
-      }
-    } catch (...) {}
-  }
-}
-
 void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
                                       uint32_t frontbuffer_height) {
   IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height, {});
@@ -2669,17 +2440,10 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
   vertex_buffers_in_sync_[0] = 0;
   vertex_buffers_in_sync_[1] = 0;
 
-  // Original issue owns this local identity on every exit, including early
-  // failures before a post-swap view exists.
-  const auto swap_identity = std::exchange(frame_input_pending_swap_, {});
-  const auto* prepared_identity = swap_identity.prepared ? &swap_identity : nullptr;
-  const uint64_t frame_input_swap_frame = prepared_identity ? swap_identity.frame : frame_current_;
-  const uint64_t frame_input_swap_submission =
-      prepared_identity ? swap_identity.submission : submission_current_;
-  auto fail_frame_input_observer = [this, frame_input_swap_frame, frame_input_swap_submission,
-                                    prepared_identity]() {
-    DispatchFrameInputEnd(frame_input_swap_frame, frame_input_swap_submission, false,
-                          prepared_identity);
+  const uint64_t frame_input_swap_frame = frame_current_;
+  const uint64_t frame_input_swap_submission = submission_current_;
+  auto fail_frame_input_observer = [this, frame_input_swap_frame, frame_input_swap_submission]() {
+    DispatchFrameInputEnd(frame_input_swap_frame, frame_input_swap_submission, false);
   };
 
   if (!graphics_system_) {
@@ -2702,7 +2466,6 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
     return;
   }
 
-  const bool submission_had_prior_guest_work = submission_open_;
   // In case the swap command is the only one in the frame.
   if (!BeginSubmission(true)) {
     fail_frame_input_observer();
@@ -2711,10 +2474,6 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
     FailLiveFrameCapture("begin_submission_failure");
     frame_capture_->Abort(GetD3D12Provider().GetDevice(), "begin_submission_failure");
     return;
-  }
-  if (current_xenos_fence_trace_token()) {
-    diagnostic::GetXenosFenceTrace().D3D12SwapRecording(
-        current_xenos_fence_trace_token(), submission_current_, submission_had_prior_guest_work);
   }
 
   bool swap_marker_recorded = false;
@@ -2732,16 +2491,6 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
     }
   };
 
-  static bool swap_texture_capture_attempted = false;
-  std::string swap_texture_capture_path_utf8 = REXCVAR_GET(d3d12_capture_swap_texture);
-  std::filesystem::path swap_texture_capture_path;
-  if (!swap_texture_capture_attempted && !swap_texture_capture_path_utf8.empty()) {
-    swap_texture_capture_path = rex::to_path(swap_texture_capture_path_utf8);
-    std::filesystem::path scratch_path = swap_texture_capture_path;
-    scratch_path.replace_extension(".scratch.bin");
-    ArmTextureLoadScratchCapture(scratch_path);
-  }
-
   // Obtain the actual swap source texture size (resolution-scaled if it's a
   // resolve destination, or not otherwise).
   D3D12_SHADER_RESOURCE_VIEW_DESC swap_texture_srv_desc;
@@ -2750,11 +2499,6 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
   const auto& regs = *register_file_;
   auto fetch = regs.GetTextureFetch(0);
   SwapContentKey swap_content_key;
-#if defined(REX_INTERNAL_D3D12_TEXTURE_FIXTURE)
-  fixture::TraceBind(this, texture_cache_.get(), shared_memory_.get());
-  fixture::TraceContext(this, 0, frame_current_, submission_current_);
-  fixture::DrawContext(this, 0, frame_current_, submission_current_);
-#endif
   ID3D12Resource* swap_texture_resource = texture_cache_->RequestSwapTexture(
       swap_texture_srv_desc, frontbuffer_format, &frontbuffer_width_unscaled,
       &frontbuffer_height_unscaled, &swap_content_key);
@@ -2782,81 +2526,6 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
     live_frame_capture_->source_acquisition_reason = source_capture_result.acquisition_reason;
     if (source_capture_result.fatal) {
       FailLiveFrameCapture("owned_swap_source_capture_failed");
-    }
-  }
-
-  Microsoft::WRL::ComPtr<ID3D12Resource> swap_texture_capture_buffer;
-  D3D12_PLACED_SUBRESOURCE_FOOTPRINT swap_texture_capture_footprint = {};
-  UINT swap_texture_capture_row_count = 0;
-  UINT64 swap_texture_capture_row_size = 0;
-  UINT64 swap_texture_capture_buffer_size = 0;
-  uint64_t swap_texture_capture_submission = 0;
-  Microsoft::WRL::ComPtr<ID3D12Resource> swap_source_capture_buffer;
-  uint32_t swap_source_capture_size = 0;
-  uint64_t swap_source_capture_submission = 0;
-  std::filesystem::path swap_source_capture_path;
-  if (!swap_texture_capture_attempted && !swap_texture_capture_path_utf8.empty()) {
-    swap_texture_capture_attempted = true;
-
-    ID3D12Device* device = GetD3D12Provider().GetDevice();
-
-    const FormatInfo* format_info = FormatInfo::Get(fetch.format);
-    uint32_t pitch_blocks =
-        ((fetch.pitch << 5) + format_info->block_width - 1) / format_info->block_width;
-    uint32_t height_blocks =
-        (frontbuffer_height_unscaled + format_info->block_height - 1) / format_info->block_height;
-    if (fetch.tiled) {
-      height_blocks = rex::align(height_blocks, xenos::kTextureTileWidthHeight);
-    }
-    swap_source_capture_size = pitch_blocks * height_blocks * format_info->bytes_per_block();
-    D3D12_RESOURCE_DESC source_capture_buffer_desc;
-    ui::d3d12::util::FillBufferResourceDesc(source_capture_buffer_desc, swap_source_capture_size,
-                                            D3D12_RESOURCE_FLAG_NONE);
-    if (SUCCEEDED(device->CreateCommittedResource(&ui::d3d12::util::kHeapPropertiesReadback,
-                                                  D3D12_HEAP_FLAG_NONE, &source_capture_buffer_desc,
-                                                  D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                  IID_PPV_ARGS(&swap_source_capture_buffer)))) {
-      shared_memory_->UseAsCopySource();
-      SubmitBarriers();
-      deferred_command_list_.D3DCopyBufferRegion(
-          swap_source_capture_buffer.Get(), 0, shared_memory_->GetBuffer(),
-          fetch.base_address << 12, swap_source_capture_size);
-      swap_source_capture_submission = submission_current_;
-      shared_memory_->UseForReading();
-      SubmitBarriers();
-      swap_source_capture_path = swap_texture_capture_path;
-      swap_source_capture_path.replace_extension(".source.bin");
-    } else {
-      REXGPU_ERROR("Failed to create the swap source capture buffer");
-    }
-
-    device->GetCopyableFootprints(&swap_texture_desc, 0, 1, 0, &swap_texture_capture_footprint,
-                                  &swap_texture_capture_row_count, &swap_texture_capture_row_size,
-                                  &swap_texture_capture_buffer_size);
-    D3D12_RESOURCE_DESC capture_buffer_desc;
-    ui::d3d12::util::FillBufferResourceDesc(capture_buffer_desc, swap_texture_capture_buffer_size,
-                                            D3D12_RESOURCE_FLAG_NONE);
-    if (FAILED(device->CreateCommittedResource(
-            &ui::d3d12::util::kHeapPropertiesReadback, D3D12_HEAP_FLAG_NONE, &capture_buffer_desc,
-            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&swap_texture_capture_buffer)))) {
-      REXGPU_ERROR("Failed to create the pre-gamma swap texture capture buffer");
-    } else {
-      PushTransitionBarrier(swap_texture_resource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                            D3D12_RESOURCE_STATE_COPY_SOURCE);
-      SubmitBarriers();
-      D3D12_TEXTURE_COPY_LOCATION capture_dest = {};
-      capture_dest.pResource = swap_texture_capture_buffer.Get();
-      capture_dest.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-      capture_dest.PlacedFootprint = swap_texture_capture_footprint;
-      D3D12_TEXTURE_COPY_LOCATION capture_source = {};
-      capture_source.pResource = swap_texture_resource;
-      capture_source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-      capture_source.SubresourceIndex = 0;
-      deferred_command_list_.D3DCopyTextureRegion(&capture_dest, 0, 0, 0, &capture_source, nullptr);
-      PushTransitionBarrier(swap_texture_resource, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-      SubmitBarriers();
-      swap_texture_capture_submission = submission_current_;
     }
   }
 
@@ -2900,7 +2569,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
   // before the presenter refresh consumes the guest output. Submission status
   // is deliberately reported later by DispatchFrameInputEnd.
   DispatchFrameInputSwap(frame_input_swap_frame, frame_input_swap_submission, frontbuffer_ptr,
-                         frontbuffer_width, frontbuffer_height, prepared_identity);
+                         frontbuffer_width, frontbuffer_height);
   bool swap_source_scaled = frontbuffer_width_unscaled && frontbuffer_height_unscaled &&
                             (source_width_scaled != frontbuffer_width_unscaled ||
                              source_height_scaled != frontbuffer_height_unscaled);
@@ -3246,8 +2915,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
   // before RefreshGuestOutput; this callback reports the eventual result.
   const bool outer_submission_succeeded = EndSubmission(true);
   if (!outer_submission_succeeded || swap_submission_failed) {
-    DispatchFrameInputEnd(frame_input_swap_frame, frame_input_swap_submission, false,
-                          prepared_identity);
+    DispatchFrameInputEnd(frame_input_swap_frame, frame_input_swap_submission, false);
     frame_capture_->Abort(GetD3D12Provider().GetDevice(), "submission_failure");
     FailPendingDrawCaptureMailbox();
     FailLiveFrameCapture("submission_failure");
@@ -3260,19 +2928,12 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
       draw_capture_pending_.reset();
       draw_capture_failure_reason_.clear();
     }
-    if (swap_texture_capture_buffer) {
-      submission_retry_resources_.push_back(std::move(swap_texture_capture_buffer));
-    }
-    if (swap_source_capture_buffer) {
-      submission_retry_resources_.push_back(std::move(swap_source_capture_buffer));
-    }
     return;
   }
 
   // Complete the callback-delivered frame only after the original submission
   // has succeeded. No host texture or swap readback is created for this path.
-  DispatchFrameInputEnd(frame_input_swap_frame, frame_input_swap_submission, true,
-                        prepared_identity);
+  DispatchFrameInputEnd(frame_input_swap_frame, frame_input_swap_submission, true);
 
   bool swap_boundary_fence_succeeded = true;
   std::filesystem::path frame_capture_path;
@@ -3313,83 +2974,6 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
   }
 
   FinalizeDrawCapture();
-  if (swap_texture_capture_buffer) {
-    if (!CheckSubmissionFence(swap_texture_capture_submission)) {
-      REXGPU_ERROR("Failed to await the pre-gamma swap texture capture submission");
-    } else if (CreateDiagnosticCaptureParent(swap_texture_capture_path, "pre-gamma swap texture")) {
-      D3D12_RANGE read_range = {swap_texture_capture_footprint.Offset,
-                                swap_texture_capture_buffer_size};
-      void* mapping = nullptr;
-      if (FAILED(swap_texture_capture_buffer->Map(0, &read_range, &mapping))) {
-        REXGPU_ERROR("Failed to map the pre-gamma swap texture capture buffer");
-      } else {
-        std::ofstream capture_file(swap_texture_capture_path, std::ios::binary);
-        const uint8_t* capture_base =
-            static_cast<const uint8_t*>(mapping) + swap_texture_capture_footprint.Offset;
-        for (UINT row = 0; row < swap_texture_capture_row_count; ++row) {
-          capture_file.write(
-              reinterpret_cast<const char*>(
-                  capture_base + size_t(row) * swap_texture_capture_footprint.Footprint.RowPitch),
-              swap_texture_capture_row_size);
-        }
-        D3D12_RANGE write_range = {0, 0};
-        swap_texture_capture_buffer->Unmap(0, &write_range);
-        if (!capture_file) {
-          REXGPU_ERROR("Failed to write the pre-gamma swap texture capture");
-        } else {
-          REXGPU_INFO(
-              "Captured pre-gamma swap texture: {}x{}, format {}, row pitch {}, "
-              "row size {}, {} rows, submission {}, path {}",
-              swap_texture_desc.Width, swap_texture_desc.Height, uint32_t(swap_texture_desc.Format),
-              swap_texture_capture_footprint.Footprint.RowPitch, swap_texture_capture_row_size,
-              swap_texture_capture_row_count, swap_texture_capture_submission,
-              rex::path_to_utf8(swap_texture_capture_path));
-        }
-      }
-    }
-  }
-
-  auto write_buffer_capture = [this](ID3D12Resource* buffer, uint32_t size,
-                                     const std::filesystem::path& path, uint64_t submission,
-                                     const char* name) {
-    if (!buffer || !size || path.empty()) {
-      return;
-    }
-    if (!submission || !CheckSubmissionFence(submission)) {
-      REXGPU_ERROR("Skipping the {} capture because submission {} did not complete", name,
-                   submission);
-      return;
-    }
-    if (!CreateDiagnosticCaptureParent(path, name)) {
-      return;
-    }
-    D3D12_RANGE read_range = {0, size};
-    void* mapping = nullptr;
-    if (FAILED(buffer->Map(0, &read_range, &mapping))) {
-      REXGPU_ERROR("Failed to map the {} capture buffer", name);
-      return;
-    }
-    std::ofstream capture_file(path, std::ios::binary);
-    capture_file.write(reinterpret_cast<const char*>(mapping), size);
-    D3D12_RANGE write_range = {0, 0};
-    buffer->Unmap(0, &write_range);
-    if (!capture_file) {
-      REXGPU_ERROR("Failed to write the {} capture", name);
-    }
-  };
-  write_buffer_capture(swap_source_capture_buffer.Get(), swap_source_capture_size,
-                       swap_source_capture_path, swap_source_capture_submission, "swap source");
-  write_buffer_capture(texture_load_scratch_capture_buffer_.Get(),
-                       texture_load_scratch_capture_size_, texture_load_scratch_capture_path_,
-                       texture_load_scratch_capture_submission_, "texture-load scratch");
-  for (const DiagnosticBufferCapture& capture : diagnostic_buffer_captures_) {
-    write_buffer_capture(capture.buffer.Get(), capture.size, capture.path, capture.submission,
-                         "diagnostic buffer");
-  }
-  diagnostic_buffer_captures_.clear();
-  texture_load_scratch_capture_buffer_.Reset();
-  texture_load_scratch_capture_size_ = 0;
-  texture_load_scratch_capture_submission_ = 0;
 }
 
 void D3D12CommandProcessor::PrepareForWait() {
@@ -3408,15 +2992,6 @@ void D3D12CommandProcessor::OnPrimaryBufferEnd() {
     if (!EndSubmission(false)) {
       REXGPU_WARN("Deferred primary-buffer-end submission remains pending");
     }
-  }
-  auto& fence_trace = diagnostic::GetXenosFenceTrace();
-  if (fence_trace.enabled()) {
-    fence_trace.PollTimeouts();
-  }
-  if (fence_trace.enabled() && fence_trace.HasSubmittedWatches() && submission_fence_) {
-    uint64_t completed = submission_fence_->GetCompletedValue();
-    fence_trace.D3D12FenceCompleted(reinterpret_cast<uint64_t>(submission_fence_), completed,
-                                    diagnostic::IsFenceCompletionValueValid(completed));
   }
 }
 
@@ -3839,23 +3414,9 @@ D3D12CommandProcessor::LiveFrameDrawScheduleResult D3D12CommandProcessor::Schedu
                 ? kLiveFrameMaxReadbackBytes - frame.readback_bytes
                 : 0;
         D3D12TextureCache::TextureCaptureIdentity identity;
-#if defined(REX_INTERNAL_D3D12_TEXTURE_FIXTURE)
-        const size_t fixture_map_size = frame.texture_capture_indices.size();
-        const size_t fixture_capture_count = frame.texture_captures.size();
-        const uint64_t fixture_readback_bytes = frame.readback_bytes;
-#endif
         const D3D12TextureCache::TextureCaptureResult identity_result =
             texture_cache_->GetActiveTextureCaptureIdentity(binding, identity);
         if (identity_result == D3D12TextureCache::TextureCaptureResult::kUnresolved) {
-#if defined(REX_INTERNAL_D3D12_TEXTURE_FIXTURE)
-          if (identity.texture_instance_id || identity.content_generation ||
-              fixture_map_size != frame.texture_capture_indices.size() ||
-              fixture_capture_count != frame.texture_captures.size() ||
-              fixture_readback_bytes != frame.readback_bytes)
-            fixture::Error(25);
-          fixture::Rejected(event_id, frame.texture_capture_indices.size(),
-                            frame.texture_captures.size(), frame.readback_bytes);
-#endif
           texture_readback.use.availability = diagnostic::DrawCaptureAvailability::kUnavailable;
           texture_readback.use.unavailable_reason =
               diagnostic::DrawCaptureReason::kTextureUnresolved;
@@ -3887,38 +3448,22 @@ D3D12CommandProcessor::LiveFrameDrawScheduleResult D3D12CommandProcessor::Schedu
           }
           continue;
         }
-        bool independent = false;
-#if defined(REX_INTERNAL_D3D12_TEXTURE_FIXTURE)
-        independent = fixture::Select(this, event_id, stage, uint32_t(binding_index),
-                                      binding.fetch_constant, binding.is_signed,
-                                      identity.texture_instance_id, identity.content_generation);
-#endif
-        if (!independent) {
-          const auto existing = frame.texture_capture_indices.find(identity);
-          if (existing != frame.texture_capture_indices.end()) {
-            texture_readback.capture_index = existing->second;
-            texture_readback.use.data_available = true;
-            texture_readback.use.availability = diagnostic::DrawCaptureAvailability::kComplete;
-#if defined(REX_INTERNAL_D3D12_TEXTURE_FIXTURE)
-            fixture::Use(event_id, existing->second,
-                         reinterpret_cast<uint64_t>(
-                             frame.texture_captures[existing->second].capture.buffer.Get()),
-                         0, true);
-#endif
-            continue;
-          }
+        const auto existing = frame.texture_capture_indices.find(identity);
+        if (existing != frame.texture_capture_indices.end()) {
+          texture_readback.capture_index = existing->second;
+          texture_readback.use.data_available = true;
+          texture_readback.use.availability = diagnostic::DrawCaptureAvailability::kComplete;
+          continue;
         }
         const uint32_t capture_index = uint32_t(frame.texture_captures.size());
-        if (!independent)
-          frame.texture_capture_indices.emplace(identity, capture_index);
+        frame.texture_capture_indices.emplace(identity, capture_index);
         frame.texture_captures.emplace_back();
         const D3D12TextureCache::TextureCaptureResult result =
             texture_cache_->ScheduleActiveTextureCapture(
                 binding, frame.texture_captures.back().capture, remaining_readback_bytes);
-        if (!independent && result == D3D12TextureCache::TextureCaptureResult::kCaptured &&
+        if (result == D3D12TextureCache::TextureCaptureResult::kCaptured &&
             frame.texture_captures.back().capture.identity != identity) {
-          if (!independent)
-            frame.texture_capture_indices.erase(identity);
+          frame.texture_capture_indices.erase(identity);
           frame.texture_capture_indices.emplace(frame.texture_captures.back().capture.identity,
                                                 capture_index);
         }
@@ -3929,8 +3474,7 @@ D3D12CommandProcessor::LiveFrameDrawScheduleResult D3D12CommandProcessor::Schedu
           capture.texture_bindings_complete = false;
           capture.acquisition = diagnostic::DrawCaptureAvailability::kPartial;
           capture.acquisition_reason = texture_readback.use.unavailable_reason;
-          if (!independent)
-            frame.texture_capture_indices.erase(identity);
+          frame.texture_capture_indices.erase(identity);
           frame.texture_captures.pop_back();
           continue;
         }
@@ -3941,8 +3485,7 @@ D3D12CommandProcessor::LiveFrameDrawScheduleResult D3D12CommandProcessor::Schedu
           capture.texture_bindings_complete = false;
           capture.acquisition = diagnostic::DrawCaptureAvailability::kPartial;
           capture.acquisition_reason = texture_readback.use.unavailable_reason;
-          if (!independent)
-            frame.texture_capture_indices.erase(identity);
+          frame.texture_capture_indices.erase(identity);
           frame.texture_captures.pop_back();
           continue;
         }
@@ -3952,8 +3495,7 @@ D3D12CommandProcessor::LiveFrameDrawScheduleResult D3D12CommandProcessor::Schedu
           capture.texture_bindings_complete = false;
           capture.acquisition = diagnostic::DrawCaptureAvailability::kPartial;
           capture.acquisition_reason = texture_readback.use.unavailable_reason;
-          if (!independent)
-            frame.texture_capture_indices.erase(identity);
+          frame.texture_capture_indices.erase(identity);
           frame.texture_captures.pop_back();
           continue;
         }
@@ -3963,8 +3505,7 @@ D3D12CommandProcessor::LiveFrameDrawScheduleResult D3D12CommandProcessor::Schedu
           capture.texture_bindings_complete = false;
           capture.acquisition = diagnostic::DrawCaptureAvailability::kPartial;
           capture.acquisition_reason = texture_readback.use.unavailable_reason;
-          if (!independent)
-            frame.texture_capture_indices.erase(identity);
+          frame.texture_capture_indices.erase(identity);
           frame.texture_captures.pop_back();
           continue;
         }
@@ -3979,13 +3520,6 @@ D3D12CommandProcessor::LiveFrameDrawScheduleResult D3D12CommandProcessor::Schedu
         texture_readback.capture_index = capture_index;
         texture_readback.use.data_available = true;
         texture_readback.use.availability = diagnostic::DrawCaptureAvailability::kComplete;
-#if defined(REX_INTERNAL_D3D12_TEXTURE_FIXTURE)
-        if (independent && frame.texture_captures.back().capture.identity != identity)
-          fixture::Error(22);
-        fixture::Use(event_id, capture_index,
-                     reinterpret_cast<uint64_t>(frame.texture_captures.back().capture.buffer.Get()),
-                     frame.texture_captures.back().capture.buffer_size, false);
-#endif
       }
       return true;
     };
@@ -4789,11 +4323,6 @@ Shader* D3D12CommandProcessor::LoadShader(xenos::ShaderType shader_type, uint32_
 bool D3D12CommandProcessor::CopyFrameInputGuestMemory(void* context, uint32_t physical_address,
                                                       std::span<uint8_t> destination) noexcept {
   auto* command_processor = static_cast<D3D12CommandProcessor*>(context);
-  auto* costs = frame_input_costs.ForOwner(command_processor);
-  FrameInputCostScope cost_scope(costs, FrameInputCosts::Stage::kGuestRead);
-  if (costs) {
-    costs->ReadRequest(destination.size());
-  }
   if (!command_processor || !command_processor->memory_ ||
       destination.size() > std::numeric_limits<uint32_t>::max()) {
     return false;
@@ -4819,9 +4348,6 @@ bool D3D12CommandProcessor::CopyFrameInputGuestMemory(void* context, uint32_t ph
       return false;
     }
     std::memcpy(destination.data(), source, destination.size());
-  }
-  if (costs) {
-    costs->ReadSucceeded(destination.size());
   }
   return true;
 }
@@ -4930,62 +4456,21 @@ diagnostic::DrawCaptureGuestMemoryVersion D3D12CommandProcessor::GetFrameInputBu
 void D3D12CommandProcessor::RefreshFrameInputObserver() {
   const auto mailbox = diagnostic::GetDrawCaptureMailbox();
   if (!mailbox->HasFrameInputObserver()) {
-#if defined(REX_INTERNAL_D3D12_TEXTURE_FIXTURE)
-    if (frame_input_observer_token_)
-      fixture::TraceLifecycle(this, 4);
-#endif
     frame_input_buffer_versions_.reset();
-    frame_input_native_sources_.reset();
-    frame_input_native_source_address_ = frame_input_native_source_length_ = 0;
-    frame_input_native_source_generation_ = 0;
-    LogFrameInputCosts(frame_input_costs.Bind(false, nullptr, 0));
     frame_input_observer_token_ = {};
     frame_input_frame_open_ = false;
-    frame_input_prepared_draws_ = false;
     frame_input_guest_memory_dirty_ranges_.clear();
     frame_input_guest_memory_dirty_all_ = false;
     return;
   }
   const auto token = mailbox->GetFrameInputObserverToken();
-  frame_input_prepared_draws_ = mailbox->HasFrameInputPreparedDrawObserver(token);
-  LogFrameInputCosts(
-      frame_input_costs.Bind(REXCVAR_GET(d3d12_frame_input_costs), this, token.value));
   if (token != frame_input_observer_token_) {
-#if defined(REX_INTERNAL_D3D12_TEXTURE_FIXTURE)
-    if (frame_input_observer_token_)
-      fixture::TraceLifecycle(this, 5);
-#endif
     frame_input_buffer_versions_.reset();
-    frame_input_native_sources_.reset();
-    frame_input_native_source_address_ = frame_input_native_source_length_ = 0;
-    frame_input_native_source_generation_ = 0;
     frame_input_observer_token_ = token;
     frame_input_next_event_id_ = 1;
     frame_input_frame_open_ = false;
     frame_input_guest_memory_dirty_ranges_.clear();
     frame_input_guest_memory_dirty_all_ = false;
-  }
-  if (frame_input_prepared_draws_ && !frame_input_native_sources_) {
-    try {
-      if (!frame_input_native_source_rejections_) {
-        frame_input_native_source_rejections_ =
-            std::make_unique<FrameInputNativeSourceRejections>();
-        // A failed allocation may have left no interval owner. Retain that
-        // uncertainty across observer replacement before allowing CPU reads.
-        if (frame_input_native_sources_failed_) {
-          frame_input_native_source_rejections_->FailClosed();
-        }
-      }
-      frame_input_native_sources_ = std::make_unique<FrameInputNativeSources>(
-          *memory_, *shared_memory_, frame_input_native_source_rejections_.get());
-    } catch (...) {
-      // Keep the original command running while native-source admission stays
-      // closed for this command processor lifetime.
-      frame_input_native_sources_failed_ = true;
-      if (frame_input_native_source_rejections_) {
-        frame_input_native_source_rejections_->FailClosed();
-      }
-    }
   }
 }
 
@@ -4994,7 +4479,7 @@ void D3D12CommandProcessor::DispatchFrameInputDraw(
     const IndexBufferInfo* index_buffer_info, bool major_mode_explicit, D3D12Shader* vertex_shader,
     D3D12Shader* pixel_shader, bool original_host_issued,
     diagnostic::DrawCaptureExecutionStatus execution_status,
-    diagnostic::DrawCaptureReason execution_reason, bool prepared) {
+    diagnostic::DrawCaptureReason execution_reason) {
   try {
     RefreshFrameInputObserver();
   } catch (...) {
@@ -5009,22 +4494,14 @@ void D3D12CommandProcessor::DispatchFrameInputDraw(
   } catch (...) {
     return;
   }
-  if (!token || !frame_input_frame_open_ || !mailbox->HasFrameInputObserver() ||
-      (prepared && !mailbox->HasFrameInputPreparedDrawObserver(token))) {
+  if (!token || !frame_input_frame_open_ || !mailbox->HasFrameInputObserver()) {
     return;
   }
 
-  auto* costs = frame_input_costs.ForOwner(this);
-  if (costs) {
-    costs->Touch(frame_current_, submission_current_);
-  }
-  FrameInputCostScope cost_scope(costs, FrameInputCosts::Stage::kDrawTotal);
   const RegisterFile& regs = *register_file_;
   diagnostic::DrawCaptureFrameInputDrawView draw;
   draw.id = frame_input_next_event_id_;
-  if (!prepared) {
-    ++frame_input_next_event_id_;
-  }
+  ++frame_input_next_event_id_;
   draw.frame = frame_current_;
   draw.submission = submission_current_;
   draw.registers = std::span<const uint32_t>(regs.values, RegisterFile::kRegisterCount);
@@ -5060,25 +4537,13 @@ void D3D12CommandProcessor::DispatchFrameInputDraw(
                           ? 0
                           : static_cast<uint32_t>(index_buffer_info->length);
   }
-  auto dispatch_draw = [&] {
-    const bool accepted =
-        ObserveFrameInputCallback(costs, FrameInputCosts::Stage::kDrawCallback, [&] {
-          return prepared ? mailbox->DispatchFrameInputPreparedDraw(token, draw)
-                          : mailbox->DispatchFrameInputDraw(token, draw);
-        });
-#if defined(REX_INTERNAL_D3D12_TEXTURE_FIXTURE)
-    fixture::TraceObserver(this, false, prepared, draw.id, token.value, draw.frame, draw.submission,
-                           accepted, original_host_issued);
-#endif
-    return accepted;
-  };
-  if (!prepared && execution_status != diagnostic::DrawCaptureExecutionStatus::kIssued) {
+  auto dispatch_draw = [&] { return mailbox->DispatchFrameInputDraw(token, draw); };
+  if (execution_status != diagnostic::DrawCaptureExecutionStatus::kIssued) {
     (void)dispatch_draw();
     return;
   }
 
   try {
-    FrameInputCostScope shader_cost_scope(costs, FrameInputCosts::Stage::kDrawShader);
     if (vertex_shader) {
       pipeline_cache_->AnalyzeShaderUcode(*vertex_shader);
     }
@@ -5090,93 +4555,9 @@ void D3D12CommandProcessor::DispatchFrameInputDraw(
       // host pixel shaders. A used binding is explicitly unavailable below.
       pipeline_cache_->AnalyzeShaderUcode(*guest_pixel_shader);
     }
-    shader_cost_scope.Finish();
-
-    if (prepared && (!guest_vertex_shader || !guest_vertex_shader->is_ucode_analyzed() ||
-                     !guest_pixel_shader || !guest_pixel_shader->is_ucode_analyzed())) {
-      draw.cpu_data_complete = false;
-      draw.unavailable_reason = diagnostic::DrawCaptureReason::kTextureSource;
-      (void)dispatch_draw();
-      return;
-    }
 
     const diagnostic::DrawCaptureGuestMemoryReader memory_reader{
         this, &D3D12CommandProcessor::CopyFrameInputGuestMemory};
-    if (prepared) {
-      FrameInputCostScope texture_cost_scope(costs, FrameInputCosts::Stage::kDrawTextures);
-      FrameInputDrawBuilderInput builder_input{
-          regs,
-          *texture_cache_,
-          vertex_shader,
-          pixel_shader,
-          guest_vertex_shader,
-          guest_pixel_shader,
-          memory_reader,
-          [this](uint32_t address, uint32_t size) {
-            return IsFrameInputGuestMemoryDirtyLedger(address, size);
-          },
-          [this](uint32_t address, uint32_t size) {
-            return !shared_memory_ ||
-                   shared_memory_->IsRangeWrittenByGpu(address & 0x1FFFFFFFu, size);
-          },
-          [this](uint32_t address, uint32_t size) {
-            return IsFrameInputGuestMemoryReadable(address, size);
-          },
-          [this](uint32_t address, uint32_t size) {
-            return GetFrameInputBufferVersion(address, size);
-          },
-          [this](const Shader::PreparedSamplerBinding& binding, uint32_t& value) {
-            D3D12Shader::SamplerBinding sampler{0,
-                                                binding.fetch_constant,
-                                                binding.sampler.mag_filter,
-                                                binding.sampler.min_filter,
-                                                binding.sampler.mip_filter,
-                                                binding.sampler.aniso_filter};
-            value = texture_cache_->GetSamplerParameters(sampler).value;
-            return true;
-          },
-          [this](uint32_t address, uint32_t size) {
-            address &= 0x1FFFFFFFu;
-            // A failed resolve invalidates every retained CPU range. Do this
-            // before native-source classification so the exact RG16 owner
-            // cannot bypass a fail-closed dirty-all ledger.
-            if (frame_input_guest_memory_dirty_all_) {
-              return diagnostic::DrawCaptureReason::kTextureSource;
-            }
-            if (frame_input_native_sources_failed_ && !frame_input_native_source_rejections_) {
-              return diagnostic::DrawCaptureReason::kTextureSource;
-            }
-            if (frame_input_native_sources_) {
-              switch (frame_input_native_sources_->Classify(address, size)) {
-                case FrameInputNativeSources::State::kUnresolved:
-                  return diagnostic::DrawCaptureReason::kTextureUnresolved;
-                case FrameInputNativeSources::State::kRejected:
-                  return diagnostic::DrawCaptureReason::kTextureSource;
-                default:
-                  break;
-              }
-            }
-            if (frame_input_native_source_rejections_ &&
-                frame_input_native_source_rejections_->Overlaps(address, size)) {
-              return diagnostic::DrawCaptureReason::kTextureSource;
-            }
-            return diagnostic::DrawCaptureReason::kNone;
-          },
-          index_count};
-      FrameInputDrawBuilderResult builder_result;
-      (void)FrameInputDrawBuilder::BuildPrepared(builder_input, builder_result, draw);
-      if (frame_input_native_sources_) {
-        for (auto& view : builder_result.textures) {
-          if (!frame_input_native_sources_->BindTextureView(view)) {
-            draw.cpu_data_complete = false;
-            draw.unavailable_reason = diagnostic::DrawCaptureReason::kTextureSource;
-          }
-        }
-      }
-      texture_cost_scope.Finish();
-      (void)dispatch_draw();
-      return;
-    }
     std::vector<diagnostic::DrawCaptureFrameInputVertexFetchView> vertex_fetches;
     bool vertex_fetches_valid = vertex_shader != nullptr;
     bool vertex_fetch_dirty = false;
@@ -5204,9 +4585,6 @@ void D3D12CommandProcessor::DispatchFrameInputDraw(
           } else if (IsFrameInputGuestMemoryDirty(view.physical_address, view.size)) {
             vertex_fetches_valid = false;
             vertex_fetch_dirty = true;
-          } else if (prepared &&
-                     !IsFrameInputGuestMemoryReadable(view.physical_address, view.size)) {
-            vertex_fetches_valid = false;
           } else {
             view.memory_version = GetFrameInputBufferVersion(view.physical_address, view.size);
           }
@@ -5217,25 +4595,17 @@ void D3D12CommandProcessor::DispatchFrameInputDraw(
 
     std::vector<std::array<uint32_t, 6>> texture_words;
     std::vector<diagnostic::DrawCaptureFrameInputTextureView> textures;
-    FrameInputCostScope texture_cost_scope(costs, FrameInputCosts::Stage::kDrawTextures);
-    // Translation may still be asynchronous during preparation. Only original
-    // delivery reads its published bindings; prepared demand uses raw analysis.
     const size_t vertex_texture_binding_count =
-        !prepared && vertex_shader ? vertex_shader->GetTextureBindingsAfterTranslation().size() : 0;
+        vertex_shader ? vertex_shader->GetTextureBindingsAfterTranslation().size() : 0;
     const size_t pixel_texture_binding_count =
-        !prepared && pixel_shader ? pixel_shader->GetTextureBindingsAfterTranslation().size() : 0;
+        pixel_shader ? pixel_shader->GetTextureBindingsAfterTranslation().size() : 0;
     const size_t missing_pixel_texture_binding_count =
         (guest_pixel_shader && !pixel_shader) ? guest_pixel_shader->texture_bindings().size() : 0;
     const size_t texture_binding_count = vertex_texture_binding_count +
                                          pixel_texture_binding_count +
                                          missing_pixel_texture_binding_count;
-    const size_t prepared_binding_capacity =
-        prepared ? 2 * (guest_vertex_shader->texture_bindings().size() +
-                        guest_pixel_shader->texture_bindings().size())
-                 : 0;
     texture_words.reserve(
-        std::max<size_t>(xenos::kTextureFetchConstantCount,
-                         std::max(texture_binding_count, prepared_binding_capacity)));
+        std::max<size_t>(xenos::kTextureFetchConstantCount, texture_binding_count));
     textures.reserve(texture_words.capacity());
     bool texture_bindings_complete = true;
 
@@ -5275,44 +4645,6 @@ void D3D12CommandProcessor::DispatchFrameInputDraw(
         view.unavailable_reason = diagnostic::DrawCaptureReason::kTextureSource;
         textures.push_back(view);
         return false;
-      }
-      if (prepared) {
-        if (!texture_cache_->PrepareFrameInputTexture(fetch, view)) {
-          textures.push_back(view);
-          return false;
-        }
-        view.component_mapping |=
-            D3D12_SHADER_COMPONENT_MAPPING_ALWAYS_SET_BIT_AVOIDING_ZEROMEM_MISTAKES;
-        bool sampler_found = false;
-        for (const auto& sampler : samplers) {
-          if (sampler.fetch_constant != fetch_constant) {
-            continue;
-          }
-          const uint32_t value = texture_cache_->GetSamplerParameters(sampler).value;
-          if (sampler_found && view.sampler_value != value) {
-            view.available = false;
-            view.unavailable_reason = diagnostic::DrawCaptureReason::kTextureSource;
-            textures.push_back(view);
-            return false;
-          }
-          sampler_found = true;
-          view.sampler_value = value;
-        }
-        view.memory = memory_reader;
-        view.gpu_written = IsFrameInputGuestMemoryDirty(view.base_address, view.base_size) ||
-                           IsFrameInputGuestMemoryDirty(view.mip_address, view.mip_size);
-        if (!sampler_found ||
-            (view.required &&
-             (view.gpu_written ||
-              !IsFrameInputGuestMemoryReadable(view.base_address, view.base_size) ||
-              !IsFrameInputGuestMemoryReadable(view.mip_address, view.mip_size)))) {
-          view.available = false;
-          view.unavailable_reason = diagnostic::DrawCaptureReason::kTextureSource;
-        }
-        // Missing watches use the established guarded reader fallback. No
-        // active-upload token can describe this unprepared CPU metadata.
-        textures.push_back(view);
-        return view.available || !view.required;
       }
       if ((fetch.dimension == xenos::DataDimension::k1D && fetch.stacked) ||
           (fetch.dimension == xenos::DataDimension::k3D && fetch.stacked) ||
@@ -5372,31 +4704,6 @@ void D3D12CommandProcessor::DispatchFrameInputDraw(
       if (!shader) {
         return;
       }
-      if (prepared) {
-        std::vector<Shader::PreparedTextureBinding> bindings;
-        std::vector<Shader::PreparedSamplerBinding> overrides;
-        if (!Shader::PrepareTextureBindings(shader->texture_bindings(), stage != 0, bindings,
-                                            overrides)) {
-          texture_bindings_complete = false;
-          return;
-        }
-        std::vector<D3D12Shader::SamplerBinding> samplers;
-        samplers.reserve(overrides.size());
-        for (const auto& binding : overrides) {
-          samplers.push_back({0, binding.fetch_constant, binding.sampler.mag_filter,
-                              binding.sampler.min_filter, binding.sampler.mip_filter,
-                              binding.sampler.aniso_filter});
-        }
-        for (size_t i = 0; i < bindings.size(); ++i) {
-          const auto& binding = bindings[i];
-          if (!append_texture_view(stage, static_cast<uint32_t>(i), binding.fetch_constant,
-                                   binding.is_signed, samplers, true,
-                                   diagnostic::DrawCaptureReason::kNone)) {
-            texture_bindings_complete = false;
-          }
-        }
-        return;
-      }
       const auto& bindings = shader->GetTextureBindingsAfterTranslation();
       const auto& samplers = shader->GetSamplerBindingsAfterTranslation();
       for (size_t binding_index = 0; binding_index < bindings.size(); ++binding_index) {
@@ -5418,31 +4725,7 @@ void D3D12CommandProcessor::DispatchFrameInputDraw(
         append_texture_view(1, static_cast<uint32_t>(binding_index), binding.fetch_constant, false,
                             {}, false, diagnostic::DrawCaptureReason::kTextureSource);
       }
-      const bool omitted_pixel_bindings_complete =
-          guest_bindings.empty() && guest_pixel_shader->is_ucode_analyzed();
-      texture_bindings_complete = prepared
-                                      ? texture_bindings_complete && omitted_pixel_bindings_complete
-                                      : omitted_pixel_bindings_complete;
-    }
-    texture_cost_scope.Finish();
-    if (costs) {
-      // Sample while the token's context is valid. A current token here does
-      // not guarantee collector reuse, exact title ranges or GPU completion.
-      for (const auto& view : textures) {
-        using Texture = FrameInputCosts::Texture;
-        Texture state = Texture::kMissing;
-        if (!view.available) {
-          state = Texture::kUnavailable;
-        } else if (!view.required) {
-          state = Texture::kNotRequired;
-        } else if (view.gpu_written) {
-          state = Texture::kGpuWritten;
-        } else if (view.memory_version.identity && view.memory_version.generation &&
-                   view.memory_version.check) {
-          state = view.memory_version.IsCurrent() ? Texture::kCurrent : Texture::kStale;
-        }
-        costs->AddTexture(state);
-      }
+      texture_bindings_complete = guest_bindings.empty() && guest_pixel_shader->is_ucode_analyzed();
     }
 
     bool index_valid = true;
@@ -5456,10 +4739,6 @@ void D3D12CommandProcessor::DispatchFrameInputDraw(
                     !IsFrameInputGuestMemoryDirty(draw.index.physical_address, draw.index.size);
       index_dirty = !index_valid && draw.index.size != 0 &&
                     IsFrameInputGuestMemoryDirty(draw.index.physical_address, draw.index.size);
-      if (prepared && index_valid &&
-          !IsFrameInputGuestMemoryReadable(draw.index.physical_address, draw.index.size)) {
-        index_valid = false;
-      }
       const uint32_t element_size = draw.index.format == 0 ? 2 : draw.index.format == 1 ? 4 : 0;
       const uint64_t consumed_size = uint64_t(index_count) * element_size;
       if (index_valid && element_size && index_count && index_count <= draw.index.count &&
@@ -5504,20 +4783,7 @@ void D3D12CommandProcessor::DispatchFrameInputDraw(
 void D3D12CommandProcessor::DispatchFrameInputCopy(std::string_view copy_mode,
                                                    bool original_succeeded,
                                                    uint32_t written_address,
-                                                   uint32_t written_length, bool prepared) {
-#if defined(REX_INTERNAL_D3D12_TEXTURE_FIXTURE)
-  fixture::ObserverTraceScope fixture_observer{this,
-                                               true,
-                                               prepared,
-                                               original_succeeded,
-                                               false,
-                                               0,
-                                               0,
-                                               frame_current_,
-                                               submission_current_,
-                                               written_address,
-                                               written_length};
-#endif
+                                                   uint32_t written_length) {
   try {
     RefreshFrameInputObserver();
   } catch (...) {
@@ -5533,27 +4799,11 @@ void D3D12CommandProcessor::DispatchFrameInputCopy(std::string_view copy_mode,
   if (!token || !frame_input_frame_open_ || !mailbox->HasFrameInputObserver()) {
     return;
   }
-  if (prepared && !mailbox->HasFrameInputPreparedCopyObserver(token)) {
-    return;
-  }
   diagnostic::DrawCaptureFrameInputCopyView copy;
-  auto* costs = frame_input_costs.ForOwner(this);
-  if (costs) {
-    costs->Touch(frame_current_, submission_current_);
-  }
-  FrameInputCostScope cost_scope(costs, FrameInputCosts::Stage::kCopyTotal);
   copy.id = frame_input_next_event_id_;
-  if (!prepared) {
-    ++frame_input_next_event_id_;
-  }
+  ++frame_input_next_event_id_;
   copy.frame = frame_current_;
   copy.submission = submission_current_;
-#if defined(REX_INTERNAL_D3D12_TEXTURE_FIXTURE)
-  fixture_observer.observer = copy.id;
-  fixture_observer.token = token.value;
-  fixture_observer.frame = copy.frame;
-  fixture_observer.submission = copy.submission;
-#endif
   copy.copy_mode = copy_mode;
   copy.original_succeeded = original_succeeded;
   copy.written_address = written_address;
@@ -5561,15 +4811,13 @@ void D3D12CommandProcessor::DispatchFrameInputCopy(std::string_view copy_mode,
   FrameInputCopyGeometry geometry;
   try {
     copy.source_geometry.memory = {this, &D3D12CommandProcessor::CopyFrameInputGuestMemory};
-    PrepareFrameInputCopyPlan(
-        copy, *register_file_, *memory_, texture_cache_->draw_resolution_scale_x(),
-        texture_cache_->draw_resolution_scale_y(),
-        render_target_cache_->IsFixed16TruncatedToMinus1To1(), geometry, prepared);
-    if (prepared && geometry.present) {
-      copy.source_geometry.memory = {&geometry, &FrameInputCopyGeometry::Read};
-    } else if (!prepared && copy.source_geometry.size &&
-               IsFrameInputGuestMemoryReadable(copy.source_geometry.physical_address,
-                                               copy.source_geometry.size)) {
+    PrepareFrameInputCopyPlan(copy, *register_file_, *memory_,
+                              texture_cache_->draw_resolution_scale_x(),
+                              texture_cache_->draw_resolution_scale_y(),
+                              render_target_cache_->IsFixed16TruncatedToMinus1To1(), geometry);
+    if (copy.source_geometry.size &&
+        IsFrameInputGuestMemoryReadable(copy.source_geometry.physical_address,
+                                        copy.source_geometry.size)) {
       copy.source_geometry.memory_version = GetFrameInputBufferVersion(
           copy.source_geometry.physical_address & 0x1FFFFFFFu, copy.source_geometry.size);
     }
@@ -5583,103 +4831,28 @@ void D3D12CommandProcessor::DispatchFrameInputCopy(std::string_view copy_mode,
     copy.unavailable_reason = diagnostic::DrawCaptureReason::kExecutionFailure;
     copy.planned_address = copy.planned_length = 0;
   }
-  FrameInputNativeSources::Composition composition;
-  if (prepared && FrameInputNativeSources::GetPreparedResolvePlan(copy, composition)) {
-    if (frame_input_native_sources_failed_) {
-      try {
-        if (!frame_input_native_source_rejections_) {
-          frame_input_native_source_rejections_ =
-              std::make_unique<FrameInputNativeSourceRejections>();
-        }
-        (void)frame_input_native_source_rejections_->Add(copy.planned_address, copy.planned_length);
-      } catch (...) {
-        if (frame_input_native_source_rejections_) {
-          frame_input_native_source_rejections_->FailClosed();
-        }
-      }
-      frame_input_native_source_address_ = frame_input_native_source_length_ = 0;
-      frame_input_native_source_generation_ = 0;
-    } else {
-      try {
-        if (!frame_input_native_source_rejections_) {
-          frame_input_native_source_rejections_ =
-              std::make_unique<FrameInputNativeSourceRejections>();
-        }
-        if (!frame_input_native_sources_) {
-          frame_input_native_sources_ = std::make_unique<FrameInputNativeSources>(
-              *memory_, *shared_memory_, frame_input_native_source_rejections_.get());
-        }
-        if (frame_input_native_sources_->Arm(copy.planned_address, copy.planned_length, copy.id,
-                                             composition.width ? &composition : nullptr)) {
-          frame_input_native_source_address_ = copy.planned_address;
-          frame_input_native_source_length_ = copy.planned_length;
-          frame_input_native_source_generation_ = copy.id;
-        } else {
-          frame_input_native_sources_failed_ = frame_input_native_sources_->failed();
-          (void)frame_input_native_source_rejections_->Add(copy.planned_address,
-                                                           copy.planned_length);
-          frame_input_native_source_address_ = frame_input_native_source_length_ = 0;
-          frame_input_native_source_generation_ = 0;
-        }
-      } catch (...) {
-        // Native-source observation is auxiliary; failed owners close metadata
-        // to prevent stale CPU fallback for this plan. Keep the observer alive
-        // and ordinary CPU texture handling unchanged.
-        frame_input_native_sources_failed_ = true;
-        if (frame_input_native_source_rejections_) {
-          (void)frame_input_native_source_rejections_->Add(copy.planned_address,
-                                                           copy.planned_length);
-          frame_input_native_source_rejections_->FailClosed();
-        }
-        frame_input_native_source_address_ = frame_input_native_source_length_ = 0;
-        frame_input_native_source_generation_ = 0;
-      }
-    }
-  } else if (!prepared && frame_input_native_sources_ && frame_input_native_source_address_ &&
-             frame_input_native_source_length_) {
-    frame_input_native_sources_->Complete(frame_input_native_source_address_,
-                                          frame_input_native_source_length_, original_succeeded,
-                                          frame_input_native_source_generation_);
-    frame_input_native_source_address_ = frame_input_native_source_length_ = 0;
-    frame_input_native_source_generation_ = 0;
-  }
-  const bool accepted =
-      ObserveFrameInputCallback(costs, FrameInputCosts::Stage::kCopyCallback, [&] {
-        return prepared ? mailbox->DispatchFrameInputPreparedCopy(token, copy)
-                        : mailbox->DispatchFrameInputCopy(token, copy);
-      });
-#if defined(REX_INTERNAL_D3D12_TEXTURE_FIXTURE)
-  fixture_observer.accepted = accepted;
-#else
-  (void)accepted;
-#endif
+  (void)mailbox->DispatchFrameInputCopy(token, copy);
 }
 
-void D3D12CommandProcessor::DispatchFrameInputSwap(
-    uint64_t frame, uint64_t submission, uint64_t frontbuffer_ptr, uint32_t frontbuffer_width,
-    uint32_t frontbuffer_height, const FrameInputSwapIdentity* identity, bool prepared) {
+void D3D12CommandProcessor::DispatchFrameInputSwap(uint64_t frame, uint64_t submission,
+                                                   uint64_t frontbuffer_ptr,
+                                                   uint32_t frontbuffer_width,
+                                                   uint32_t frontbuffer_height) {
   // Previous draw/copy views have returned. Swap views borrow no buffer token;
   // reclaim per-frame metadata before assembling the next boundary.
-  if ((!identity || prepared) && frame_input_buffer_versions_) {
+  if (frame_input_buffer_versions_) {
     frame_input_buffer_versions_->Reset();
   }
   try {
-    if (!identity) {
-      RefreshFrameInputObserver();
-    }
+    RefreshFrameInputObserver();
   } catch (...) {
     return;
   }
-  const auto token = identity ? identity->token : frame_input_observer_token_;
+  const auto token = frame_input_observer_token_;
   std::shared_ptr<diagnostic::DrawCaptureMailbox> mailbox;
   try {
     mailbox = diagnostic::GetDrawCaptureMailbox();
   } catch (...) {
-    if (prepared) {
-      // The decoded owner retains the selected mailbox and fails that stream
-      // closed, including cleanup, without letting failure escape IssueSwap.
-      throw;
-    }
     return;
   }
   if (!token || token != frame_input_observer_token_ ||
@@ -5689,26 +4862,16 @@ void D3D12CommandProcessor::DispatchFrameInputSwap(
     frame_input_guest_memory_dirty_all_ = false;
     return;
   }
-  // A prepared observer attached after decode starts at the next decoded
-  // boundary; a legacy post-swap cannot open its prepared stream retroactively.
-  if (!identity && mailbox->HasFrameInputPreparedSwapObserver(token)) {
-    return;
-  }
 
-  auto* costs = frame_input_costs.ForOwner(this);
-  if (costs) {
-    costs->Touch(frame, submission);
-  }
   FrameInputSwapView storage;
-  const auto swap = storage.Build(
-      *register_file_, gamma_ramp_256_entry_table(), gamma_ramp_pwl_rgb(),
-      GetActualSwapPostEffect(), identity ? identity->id : frame_input_next_event_id_++, frame,
-      submission, frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+  const auto swap =
+      storage.Build(*register_file_, gamma_ramp_256_entry_table(), gamma_ramp_pwl_rgb(),
+                    GetActualSwapPostEffect(), frame_input_next_event_id_++, frame, submission,
+                    frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
   // The original result is not known until the surrounding submission ends;
   // OnFrameEnd carries that result after the presenter refresh.
-  if ((!identity || prepared) && !frame_input_frame_open_) {
-    if (!ObserveFrameInputCallback(costs, FrameInputCosts::Stage::kBeginCallback,
-                                   [&] { return mailbox->DispatchFrameInputBegin(token, swap); })) {
+  if (!frame_input_frame_open_) {
+    if (!mailbox->DispatchFrameInputBegin(token, swap)) {
       frame_input_frame_open_ = false;
       frame_input_guest_memory_dirty_ranges_.clear();
       frame_input_guest_memory_dirty_all_ = false;
@@ -5719,10 +4882,7 @@ void D3D12CommandProcessor::DispatchFrameInputSwap(
   if (!frame_input_frame_open_) {
     return;
   }
-  if (!ObserveFrameInputCallback(costs, FrameInputCosts::Stage::kSwapCallback, [&] {
-        return prepared ? mailbox->DispatchFrameInputPreparedSwap(token, swap)
-                        : mailbox->DispatchFrameInputSwap(token, swap);
-      })) {
+  if (!mailbox->DispatchFrameInputSwap(token, swap)) {
     frame_input_frame_open_ = false;
     frame_input_guest_memory_dirty_ranges_.clear();
     frame_input_guest_memory_dirty_all_ = false;
@@ -5730,26 +4890,21 @@ void D3D12CommandProcessor::DispatchFrameInputSwap(
   }
   // The swap closes the interval guard. Shared-memory page ownership still
   // protects GPU writes carried into the next frame until the CPU rewrites them.
-  if (!identity || prepared) {
-    frame_input_guest_memory_dirty_ranges_.clear();
-    frame_input_guest_memory_dirty_all_ = false;
-  }
+  frame_input_guest_memory_dirty_ranges_.clear();
+  frame_input_guest_memory_dirty_all_ = false;
 }
 
 void D3D12CommandProcessor::DispatchFrameInputEnd(uint64_t frame, uint64_t submission,
-                                                  bool original_succeeded,
-                                                  const FrameInputSwapIdentity* identity) {
+                                                  bool original_succeeded) {
   try {
-    if (!identity) {
-      RefreshFrameInputObserver();
-    }
+    RefreshFrameInputObserver();
   } catch (...) {
     frame_input_frame_open_ = false;
     frame_input_guest_memory_dirty_ranges_.clear();
     frame_input_guest_memory_dirty_all_ = false;
     return;
   }
-  const auto token = identity ? identity->token : frame_input_observer_token_;
+  const auto token = frame_input_observer_token_;
   std::shared_ptr<diagnostic::DrawCaptureMailbox> mailbox;
   try {
     mailbox = diagnostic::GetDrawCaptureMailbox();
@@ -5766,24 +4921,14 @@ void D3D12CommandProcessor::DispatchFrameInputEnd(uint64_t frame, uint64_t submi
     frame_input_guest_memory_dirty_all_ = false;
     return;
   }
-  auto* costs = frame_input_costs.ForOwner(this);
-  if (costs) {
-    costs->Touch(frame, submission);
-  }
-  const bool delivered = ObserveFrameInputCallback(
-      costs, FrameInputCosts::Stage::kEndCallback,
-      [&] { return mailbox->DispatchFrameInputEnd(token, frame, submission, original_succeeded); });
-  if (costs) {
-    LogFrameInputCosts(costs->EndFrame(delivered && original_succeeded));
-  }
-  if (!delivered || (!identity && !original_succeeded)) {
+  const bool delivered =
+      mailbox->DispatchFrameInputEnd(token, frame, submission, original_succeeded);
+  if (!delivered || !original_succeeded) {
     frame_input_buffer_versions_.reset();
     frame_input_frame_open_ = false;
     frame_input_guest_memory_dirty_ranges_.clear();
     frame_input_guest_memory_dirty_all_ = false;
   }
-  // Prepared admission keeps successor CPU input independent of the original
-  // result. Rejection still closes either mode; legacy original failure closes.
 }
 
 bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint32_t index_count,
@@ -5929,13 +5074,6 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   bool memexport_used_pixel = pixel_shader && (pixel_shader->memexport_eM_written() != 0);
   bool memexport_used = memexport_used_vertex || memexport_used_pixel;
 
-  if (frame_input_prepared_draws_) {
-    DispatchFrameInputDraw(primitive_type, index_count, index_buffer_info, major_mode_explicit,
-                           vertex_shader, pixel_shader, false,
-                           diagnostic::DrawCaptureExecutionStatus::kUnfinished,
-                           diagnostic::DrawCaptureReason::kNone, true);
-  }
-
   if (!BeginSubmission(true)) {
     frame_capture_->Abort(device, "begin_submission_failure");
     return finish_frame_capture_draw(false);
@@ -6017,11 +5155,6 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   uint32_t used_texture_mask =
       vertex_shader->GetUsedTextureMaskAfterTranslation() |
       (pixel_shader != nullptr ? pixel_shader->GetUsedTextureMaskAfterTranslation() : 0);
-#if defined(REX_INTERNAL_D3D12_TEXTURE_FIXTURE)
-  fixture::TraceBind(this, texture_cache_.get(), shared_memory_.get());
-  fixture::TraceContext(this, draw_frame_capture.event_id(), frame_current_, submission_current_);
-  fixture::DrawContext(this, draw_frame_capture.event_id(), frame_current_, submission_current_);
-#endif
   texture_cache_->RequestTextures(used_texture_mask);
 
   // Bind the pipeline after configuring it and doing everything that may bind
@@ -6088,9 +5221,6 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   if (!UpdateBindings(vertex_shader, pixel_shader, root_signature, memexport_used)) {
     return finish_frame_capture_draw(false);
   }
-#if defined(REX_INTERNAL_D3D12_TEXTURE_FIXTURE)
-  fixture::Bindings(this);
-#endif
   // Must not call anything that can change the descriptor heap from now on!
 
   // Ensure vertex buffers are resident.
@@ -6468,19 +5598,12 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
     // Invalidate textures in memexported memory and watch for changes.
     if (!memexport_ranges_.empty()) {
       for (const draw_util::MemExportRange& memexport_range : memexport_ranges_) {
-#if defined(REX_INTERNAL_D3D12_TEXTURE_FIXTURE)
-        fixture::TraceInterference(this, memexport_range.base_address_dwords << 2,
-                                   memexport_range.size_bytes, false);
-#endif
         shared_memory_->RangeWrittenByGpu(memexport_range.base_address_dwords << 2,
                                           memexport_range.size_bytes);
       }
     } else {
       // Stream constants can be invalid or dynamic, so exact destinations may
       // be unknown. Keep invalidation conservative in this case.
-#if defined(REX_INTERNAL_D3D12_TEXTURE_FIXTURE)
-      fixture::TraceInterference(this, 0, SharedMemory::kBufferSize, true);
-#endif
       shared_memory_->RangeWrittenByGpu(0, SharedMemory::kBufferSize);
     }
     if (IsReadbackMemexportEnabled(REXCVAR_GET(d3d12_readback_memexport)) &&
@@ -6651,35 +5774,14 @@ bool D3D12CommandProcessor::IssueCopy() {
     frame_capture_copy = frame_capture_->BeginCopy(
         frame_current_, submission_current_, register_file_->values, RegisterFile::kRegisterCount);
   }
-#if defined(REX_INTERNAL_D3D12_TEXTURE_FIXTURE)
-  fixture::TraceBind(this, texture_cache_.get(), shared_memory_.get());
-  fixture::CopyTraceScope fixture_copy(this, frame_capture_copy.event_id(), frame_current_,
-                                       submission_current_);
-#endif
   const ReadbackResolveMode readback_mode =
       GetReadbackResolveMode(REXCVAR_GET(d3d12_readback_resolve));
   const char* copy_mode =
       readback_mode == ReadbackResolveMode::kDisabled ? "resolve" : "resolve_readback";
-  DispatchFrameInputCopy(copy_mode, false, 0, 0, true);
   if (!BeginSubmission(true)) {
-#if defined(REX_INTERNAL_D3D12_TEXTURE_FIXTURE)
-    fixture_copy.frame = frame_current_;
-    fixture_copy.submission = submission_current_;
-#endif
     frame_capture_->Abort(GetD3D12Provider().GetDevice(), "begin_submission_failure");
     FailLiveFrameCapture("begin_submission_failure");
     frame_capture_copy.SetResult(false, "submission_failure");
-    // The prepared plan never reached a submitted owner when setup failed.
-    // Retain a rejected marker so the next frame cannot fall back to stale
-    // CPU bytes from the abandoned plan.
-    if (frame_input_native_sources_ && frame_input_native_source_address_ &&
-        frame_input_native_source_length_) {
-      frame_input_native_sources_->Reject(frame_input_native_source_address_,
-                                          frame_input_native_source_length_,
-                                          frame_input_native_source_generation_);
-      frame_input_native_source_address_ = frame_input_native_source_length_ = 0;
-      frame_input_native_source_generation_ = 0;
-    }
     DispatchFrameInputCopy(copy_mode, false, 0, 0);
     return false;
   }
@@ -6700,9 +5802,6 @@ bool D3D12CommandProcessor::IssueCopy() {
   bool copy_result;
   uint32_t written_address = 0;
   uint32_t written_length = 0;
-#if defined(REX_INTERNAL_D3D12_TEXTURE_FIXTURE)
-  fixture::TraceCopyResolve(this, frame_current_, submission_current_);
-#endif
   if (readback_mode == ReadbackResolveMode::kDisabled) {
     copy_result = render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_,
                                                 written_address, written_length);
@@ -6717,13 +5816,6 @@ bool D3D12CommandProcessor::IssueCopy() {
   }
   frame_capture_copy.SetResult(copy_result, copy_mode);
   DispatchFrameInputCopy(copy_mode, copy_result, written_address, written_length);
-#if defined(REX_INTERNAL_D3D12_TEXTURE_FIXTURE)
-  fixture_copy.result = copy_result;
-  fixture_copy.frame = frame_current_;
-  fixture_copy.submission = submission_current_;
-  fixture_copy.address = written_address;
-  fixture_copy.length = written_length;
-#endif
   return copy_result;
 }
 
@@ -7061,8 +6153,6 @@ bool D3D12CommandProcessor::CheckSubmissionFence(uint64_t await_submission) {
   if (submission_completed > submission_completed_) {
     submission_completed_ = submission_completed;
   }
-  diagnostic::GetXenosFenceTrace().D3D12FenceCompleted(
-      reinterpret_cast<uint64_t>(submission_fence_), submission_completed_, true);
   if (submission_completed_ <= submission_completed_before) {
     // Not updated - no need to reclaim or download things.
     return submission_completed_ >= await_submission;
@@ -7512,9 +6602,6 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
       return false;
     }
     submission_last_signaled_ = submitted_submission;
-    diagnostic::GetXenosFenceTrace().D3D12Submission(
-        submitted_submission, reinterpret_cast<uint64_t>(submission_command_list),
-        reinterpret_cast<uint64_t>(submission_fence_), submitted_submission);
 
     for (Microsoft::WRL::ComPtr<ID3D12Resource>& resource : submission_retry_resources_) {
       resources_for_deletion_.emplace_back(submitted_submission, resource.Detach());

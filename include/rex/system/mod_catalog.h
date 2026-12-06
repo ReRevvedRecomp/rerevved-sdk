@@ -84,7 +84,6 @@ struct ModPackage {
   bool platform_compatible = false;
   bool plugin_abi_compatible = false;
   bool desired = false;
-  std::optional<size_t> desired_order;
   bool active = false;
   std::optional<size_t> active_order;
   std::vector<ModDiagnostic> diagnostics;
@@ -101,7 +100,7 @@ struct ModCatalog {
   ModPackage* Find(std::string_view id);
 
   // Runtime-only state distinguishes desired packages from activated packages.
-  void SetDesired(std::string_view id, bool desired, std::optional<size_t> order = std::nullopt);
+  void SetDesired(std::string_view id, bool desired);
   void SetActive(std::string_view id, bool active,
                  std::optional<size_t> order = std::nullopt) noexcept;
   void MarkLoadFailed(std::string_view id, std::string message);

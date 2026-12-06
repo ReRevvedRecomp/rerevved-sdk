@@ -240,58 +240,7 @@ checksum errors report `invite code is damaged or incomplete`. Only a wrong
 prefix (`not an invite code`) and a checksummed higher payload version (`invite
 code was made for a newer version`) have distinct errors.
 
-## SDK client
-
-See [Relay client](relay-client.md) for startup configuration, guest sockets,
-session discovery, Live invites, and disconnected behavior.
-
-## Protocol v2
-
-See [Relay protocol](relay-protocol.md) for wire encoding and directory
-messages.
-
-## State and limits
-
-See [State and limits](relay-protocol.md#state-and-limits) for server-side
-handshakes, traffic budgets, session lifetime, and resource bounds.
-
-## Direct paths
-
-See [Direct relay paths](relay-direct-paths.md) for peer routing, keys,
-authentication, fallback, and the trust model.
-
 ## Build and focused tests
 
 Follow [Development](development.md#check-the-changed-surface) for
 configuration, builds, and the focused network test command.
-
-The codec, authentication, core rules, and UDP loopback use the existing Catch2
-unit target. The loopback case skips only when loopback sockets cannot be
-opened. Client tests cover the handshake, guest-port table, envelope validation,
-loopback delivery with select, broadcast replies, unchanged VDP prefixes,
-wrong-password rejection, heartbeat/loss, and timeout behavior. Directory tests
-(`[directory]`) cover the record and message codecs, paging at the size limit,
-room isolation, filters, ownership, every limit, session and token lifetime,
-token joins, update ordering, repeated token grants, the version 1 reply, and a
-two-client publish, search, lookup, token join and remove through the loopback
-server. Client tests drop, reorder and duplicate server replies and cover request
-and update saturation and failure on cleanup and loss. Live session tests
-(`[live_sessions]`) cover the option and inactive status, publication, republish
-and removal, the search writer and size probe, deferred completion, filters, QoS
-lookups, probe budgets, and a two-client publish, search, QoS lookup, join,
-transport and delete through the loopback server. Direct-path tests (`[direct]`)
-cover the message and frame codecs with malformed, truncated and oversized
-input, the replay window, `K_assoc` for room and token joins, pair-key wrapping
-and bad tags, relay availability, rate limits, candidate bounds, forged
-CANDIDATES and CONNECT_REQUEST tags and CONNECT_CLOSE, the options and status,
-and, through the loopback server, an established path that stops relay DATA for
-the pair, forced fallback, spoofed, stale and replayed frames, a replayed
-CONNECT_INFO after CONNECT_CLOSE, a CONNECT_INFO delayed past its CONNECT_CLOSE,
-a late probe acknowledgement, peer-table eviction, one-way loss of one side's
-sends, mid-match path loss with backoff, and relay-only operation without the
-option, without peer support and against a server without direct-path types. Live
-invite tests (`[live_invite]`) cover the code format and limits, `live_invite`
-configuration and an expired token, notification delivery, XINVITE_INFO, search
-by ID, the running-game join results, and host tokens and their refresh. Discord
-tests (`[discord]`) cover activity payloads with and without a party and join
-secret, and join event parsing.

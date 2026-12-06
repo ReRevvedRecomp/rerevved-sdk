@@ -42,56 +42,6 @@ ParsedTextureFetchInstruction::SamplerOverrides ParsedTextureFetchInstruction::G
   return result;
 }
 
-bool Shader::PrepareTextureBindings(const std::vector<TextureBinding>& bindings,
-                                    bool is_pixel_shader,
-                                    std::vector<PreparedTextureBinding>& output,
-                                    std::vector<PreparedSamplerBinding>& samplers) {
-  output.clear();
-  samplers.clear();
-  for (const auto& binding : bindings) {
-    const auto& instruction = binding.fetch_instr;
-    if (!instruction.GetNonZeroResultComponents()) {
-      continue;
-    }
-    if (instruction.opcode != FetchOpcode::kTextureFetch ||
-        (instruction.dimension != xenos::FetchOpDimension::k2D &&
-         instruction.dimension != xenos::FetchOpDimension::kCube) ||
-        instruction.operand_count < 2 ||
-        binding.fetch_constant >= xenos::kTextureFetchConstantCount ||
-        instruction.operands[1].storage_source != InstructionStorageSource::kTextureFetchConstant ||
-        instruction.operands[1].storage_index != binding.fetch_constant) {
-      output.clear();
-      samplers.clear();
-      return false;
-    }
-    const auto sampler = instruction.GetSamplerOverrides(is_pixel_shader);
-    // Different overrides may resolve to the same effective sampler in the
-    // current fetch. Preserve them for the texture owner to prove equivalence.
-    bool found = false;
-    for (const auto& existing : samplers) {
-      if (existing.fetch_constant == binding.fetch_constant && existing.sampler == sampler) {
-        found = true;
-        break;
-      }
-    }
-    if (!found) {
-      samplers.push_back({binding.fetch_constant, sampler});
-    }
-    found = false;
-    for (const auto& existing : output) {
-      if (existing.fetch_constant == binding.fetch_constant) {
-        found = true;
-        break;
-      }
-    }
-    if (!found) {
-      output.push_back({binding.fetch_constant, false});
-      output.push_back({binding.fetch_constant, true});
-    }
-  }
-  return true;
-}
-
 Shader::Shader(xenos::ShaderType shader_type, uint64_t ucode_data_hash,
                const uint32_t* ucode_dwords, size_t ucode_dword_count,
                std::endian ucode_source_endian)

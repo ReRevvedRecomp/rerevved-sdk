@@ -1,8 +1,8 @@
 # Runtime integration
 
 Use these contracts when embedding the SDK or replacing its presentation layer.
-See [Frame-input diagnostics](frame-input.md) for prepared GPU-input views and
-[Mod system](mod-system.md) for package contracts.
+See [Frame-input diagnostics](frame-input.md) for frame-input buffer versions
+and [Mod system](mod-system.md) for package contracts.
 
 - [ReXApp lifecycle and overlays](#rexapp-lifecycle-and-overlays)
 - [Overlay settings, skin and FPS
@@ -11,7 +11,6 @@ See [Frame-input diagnostics](frame-input.md) for prepared GPU-input views and
 - [Detached video delegate](#detached-video-delegate)
 - [Physical write notices](#physical-write-notices)
 - [Lua package runtime](#lua-package-runtime)
-- [Guest output frame timing](#guest-output-frame-timing)
 
 ## ReXApp lifecycle and overlays
 
@@ -577,18 +576,3 @@ allocation failures are translated inside the decoder. The VM closes before any
 title callback. A separate test build injects allocation denial throughout
 compilation, execution and decoding and checks state teardown; the injection
 seam is absent from the runtime library and installed API.
-
-## Guest output frame timing
-
-The D3D12 presenter exposes `GetGuestOutputFrameStats()` for CPU or GPU output
-overrides. It counts distinct output tokens whose swapchain `Present` returns
-`S_OK`. Repeated presentation, older mailbox entries, failed and occluded calls,
-and producer or consumer-copy completion do not add frames. Successful original
-output resets the measured interval.
-
-FPS and mean frame time update over completed windows of at least one second.
-After one second without a new presented token the rate becomes zero. Startup
-has no timing sample until the first complete window. The counter uses bounded
-scalar state and a monotonic clock, and its snapshots are thread-safe. It does
-not establish physical scanout or GPU retirement. F3 and the FPS counter display
-it through `SetGuestFrameStats`.

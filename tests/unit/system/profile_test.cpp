@@ -127,11 +127,11 @@ TEST_CASE("profile roots share the default path and separate named profiles", "[
 
   rex::Runtime legacy_runtime(temp.path() / "game", base);
   CHECK(legacy_runtime.base_user_data_root() == base);
-  CHECK(legacy_runtime.active_user_data_root() == base);
+  CHECK(legacy_runtime.user_data_root() == base);
 
   rex::Runtime named_runtime(temp.path() / "game", base, alpha->active_root, {}, {}, {});
   CHECK(named_runtime.base_user_data_root() == base);
-  CHECK(named_runtime.active_user_data_root() == alpha->active_root);
+  CHECK(named_runtime.user_data_root() == alpha->active_root);
   CHECK_FALSE(fs::exists(base));
 }
 
