@@ -21,8 +21,15 @@ system_link_local_address = "192.168.1.10"
 system_link_profile_name = "LAN Host"
 ```
 
-`system_link_local_address` must be an explicit local IPv4 address selected for
-that process. ReXApp generates and persists a per-player `system_link_xuid` when
+`system_link_local_address` selects the local IPv4 address for that process.
+When it is empty, ReXApp picks one for the session and leaves the saved value
+empty: the address the default route sends from, otherwise the first interface
+address that is not loopback or link-local. If the machine has neither, the
+status reads `Online failed: no local network address found` and the title
+runs without a network. Set the address when the machine has several networks
+and the default route is not the one to play on.
+
+ReXApp generates and persists a per-player `system_link_xuid` when
 it is zero; an explicit nonzero value is retained. The optional
 `system_link_profile_name` accepts at most 15 ASCII letters, digits, spaces,
 `-`, `_` or `.`, without leading or trailing spaces. An empty name becomes

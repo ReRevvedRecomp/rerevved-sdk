@@ -41,11 +41,13 @@ struct Config {
   std::filesystem::path host_password_file;
   std::string error;
 };
-// What online_host starts. Tests replace it.
+// What the freeze asks of the host machine. Tests replace it.
 struct HostServices {
   std::function<VoidResult(const online_server::Options&)> start_server = online_server::Start;
   std::function<void()> stop_server = online_server::Stop;
   std::function<VoidResult(const port_mapping::Options&)> open_port = port_mapping::Open;
+  // Network order.
+  std::function<uint32_t()> local_address = relay_link::LocalNetworkAddress;
 };
 using RandomSource = std::function<Result<relay::Digest>()>;
 

@@ -907,5 +907,13 @@ TEST_CASE("relay client selects local candidates for loopback and remote relays"
     CHECK_FALSE(IsVirtualAddress(candidate.ipv4));
   }
 }
+
+TEST_CASE("local network address is zero or a usable interface address",
+          "[kernel][relay_client][direct]") {
+  const auto host = ntohl(LocalNetworkAddress());
+  CHECK((host >> 24) != 127);
+  CHECK((host >> 16) != 0xa9fe);
+  CHECK(host < 0xe0000000u);
+}
 }  // namespace
 }  // namespace rex::kernel::xam::relay_link
