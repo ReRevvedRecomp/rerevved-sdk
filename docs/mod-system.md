@@ -246,8 +246,9 @@ default text, a throwing provider counts as locked, and an empty function clears
 it. It runs on the UI thread every frame and on any thread that applies a
 loadout, so it must be cheap and thread-safe. While locked, `ApplyModLoadout` and
 a persisting `ApplyModScriptLoadout` return `ModLoadoutApplyStatus::kLocked`
-with the reason as the diagnostic, and F1 disables the enable checkboxes, load
-order editing and Save changes and shows the reason. The lock is evaluated again
+with the reason as the diagnostic, and F1 disables the enable checkboxes and load
+order editing, shows the reason, and stops Save changes from saving Gameplay;
+Save changes can still save Visuals. The lock is evaluated again
 before writing the loadout file and committing the prepared replacement. A lock
 raised by then cancels the apply with nothing saved or published. This check
 narrows the window but cannot close it. The replacement host must enforce the
@@ -304,6 +305,9 @@ file for a logical key under `assets/`. It copies the bytes and reports the
 winning package plus lower-priority shadowed regular files. Missing files fall
 through. A present unsafe, unreadable, or oversized winning file is an error and
 never falls through. Saving an asset loadout is atomic and takes effect after
-restart; the Asset Overrides entry in the F1 Mods window stages enable and
-priority changes independently from gameplay mod order. Live Lua application
+restart. The Mods tab lists asset packs under a Visuals heading below the
+Gameplay mod list; each list has its own Rescan and Edit Order and stages enable
+and priority changes independently of the other. Save changes saves each list
+with unsaved edits, or every list that can save when none has edits. The footer
+status line shows a save error first, then unsaved changes, then restart required. Live Lua application
 does not reload asset packs or invalidate title or graphics asset caches.

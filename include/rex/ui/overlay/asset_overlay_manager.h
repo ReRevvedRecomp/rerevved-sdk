@@ -20,6 +20,23 @@ namespace rex::ui {
 
 struct Style;
 
+// Ordered by importance; a larger value outranks a smaller one. kSaveFailed is
+// the result of a save the user just ran, kValidationError a selected loadout
+// that cannot be saved, kStandingError a problem already in the profile.
+enum class LoadoutStatusKind {
+  kNone,
+  kRestartRequired,
+  kUnsaved,
+  kStandingError,
+  kValidationError,
+  kSaveFailed
+};
+
+struct LoadoutStatus {
+  LoadoutStatusKind kind = LoadoutStatusKind::kNone;
+  std::string text;
+};
+
 // Apps add tabs via ReXApp::OnConfigureModManager; every function is required.
 struct AssetOverlayLoadoutSource {
   std::string title;
@@ -50,8 +67,21 @@ class AssetOverlayManagerPane {
   void DrawContents(const Style& style);
   void DrawPopups(const Style& style);
 
- private:
+  // DrawContents is DrawList followed by DrawFooter. As a section of a larger
+  // scrolling region the list draws inline and the owner draws its own footer.
+  void DrawList(const Style& style, bool as_section = false);
+  void DrawFooter(const Style& style);
   bool IsDirty() const;
+  bool CanSave() const;
+  // Saves the staged order, or asks to replace an invalid order file first.
+  void Save();
+  LoadoutStatus Status() const;
+  bool IsEditingOrder() const { return editing_priority_; }
+  void EndOrderEdit() { editing_priority_ = false; }
+  // True while a discard or replace question of this pane is open.
+  bool HasPendingPrompt() const { return discard_popup_ || replacement_popup_; }
+
+ private:
   // Rescans and saves update the staged order only if the user has not edited it.
   void SyncSaved();
   void ClearStatus();

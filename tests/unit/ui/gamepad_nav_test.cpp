@@ -432,7 +432,11 @@ TEST_CASE("Mods window: focus, LB/RB tabs and B close", "[ui][gamepad]") {
 
   h.Frames(4, h.drawer().WantsGamepad(), Pad(X_INPUT_GAMEPAD_A), ui);
   ImGuiContext& g = *ImGui::GetCurrentContext();
-  CHECK(std::string(NavWindowName()) == "Mods##overlay");
+  // Focus lands in the sections list, a child of the Mods window.
+  REQUIRE(g.NavWindow != nullptr);
+  REQUIRE(g.NavWindow->ParentWindow != nullptr);
+  CHECK(std::string(g.NavWindow->ParentWindow->Name) == "Mods##overlay");
+  CHECK(std::string(g.NavWindow->Name).find("##mod-sections") != std::string::npos);
   CHECK(g.NavId != 0);
   CHECK(g.NavCursorVisible);
   h.Frames(2, true, Pad(), ui);
@@ -441,11 +445,11 @@ TEST_CASE("Mods window: focus, LB/RB tabs and B close", "[ui][gamepad]") {
   REQUIRE(window != nullptr);
   ImGuiTabBar* bar = g.TabBars.GetByKey(window->GetID("##package-tabs"));
   REQUIRE(bar != nullptr);
-  REQUIRE(bar->Tabs.Size == 2);
+  REQUIRE(bar->Tabs.Size == 1);
   CHECK(bar->SelectedTabId == bar->Tabs[0].ID);
 
   Tap(h, X_INPUT_GAMEPAD_RIGHT_SHOULDER, ui);
-  CHECK(bar->SelectedTabId == bar->Tabs[1].ID);
+  CHECK(bar->SelectedTabId == bar->Tabs[0].ID);
   Tap(h, X_INPUT_GAMEPAD_LEFT_SHOULDER, ui);
   CHECK(bar->SelectedTabId == bar->Tabs[0].ID);
   CHECK(closes == 0);
@@ -491,10 +495,9 @@ TEST_CASE("Mods window: an app tab joins the LB/RB cycle", "[ui][gamepad]") {
   REQUIRE(window != nullptr);
   ImGuiTabBar* bar = g.TabBars.GetByKey(window->GetID("##package-tabs"));
   REQUIRE(bar != nullptr);
-  REQUIRE(bar->Tabs.Size == 3);
+  REQUIRE(bar->Tabs.Size == 2);
   Tap(h, X_INPUT_GAMEPAD_RIGHT_SHOULDER, ui);
-  Tap(h, X_INPUT_GAMEPAD_RIGHT_SHOULDER, ui);
-  CHECK(bar->SelectedTabId == bar->Tabs[2].ID);
+  CHECK(bar->SelectedTabId == bar->Tabs[1].ID);
   Tap(h, X_INPUT_GAMEPAD_RIGHT_SHOULDER, ui);
   CHECK(bar->SelectedTabId == bar->Tabs[0].ID);
 }

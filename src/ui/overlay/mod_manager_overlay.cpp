@@ -12,6 +12,8 @@
 #include <rex/ui/overlay/mod_manager_overlay.h>
 #include <rex/ui/overlay/window_chrome.h>
 
+#include "ui/overlay/loadout_sections.h"
+
 #include <fstream>
 #include <algorithm>
 #include <vector>
@@ -82,7 +84,22 @@ bool ModManagerDialog::RequestPanesClose() {
   return true;
 }
 
+bool ModManagerDialog::AnyPromptOpen() const {
+  if (discard_popup_ || replacement_popup_ ||
+      (asset_manager_ && asset_manager_->HasPendingPrompt())) {
+    return true;
+  }
+  return std::any_of(extra_panes_.begin(), extra_panes_.end(),
+                     [](const auto& pane) { return pane->HasPendingPrompt(); });
+}
+
 bool ModManagerDialog::RequestClose() {
+  // One modal at a time: a close asked while a question is open waits for it.
+  if (AnyPromptOpen()) {
+    return false;
+  }
+  // A section the user may discard must not be saved afterwards.
+  pending_saves_.clear();
   if (IsDirty()) {
     discard_popup_ = true;
     return false;
@@ -114,11 +131,11 @@ void ModManagerDialog::ApplyStaged(bool replace_invalid_current) {
 void ModManagerDialog::DrawDiscardPopup() {
   bool discarded = false;
   // B that opened the popup must not also answer it.
-  const bool was_open = ImGui::IsPopupOpen("Discard unsaved changes?");
+  const bool was_open = ImGui::IsPopupOpen("Discard unsaved changes?##gameplay");
   if (discard_popup_) {
-    ImGui::OpenPopup("Discard unsaved changes?");
+    ImGui::OpenPopup("Discard unsaved changes?##gameplay");
   }
-  if (!ImGui::BeginPopupModal("Discard unsaved changes?", nullptr,
+  if (!ImGui::BeginPopupModal("Discard unsaved changes?##gameplay", nullptr,
                               ImGuiWindowFlags_AlwaysAutoResize)) {
     return;
   }
@@ -129,6 +146,7 @@ void ModManagerDialog::DrawDiscardPopup() {
   ImGui::TextWrapped("Discard enabled and load-order changes?");
   if (OverlayButton(imgui_drawer()->style(), "Discard")) {
     staged_ids_ = runtime_ ? runtime_->mod_order_ids() : std::vector<std::string>{};
+    pending_saves_.clear();
     discard_popup_ = false;
     ImGui::CloseCurrentPopup();
     discarded = true;
@@ -145,11 +163,11 @@ void ModManagerDialog::DrawDiscardPopup() {
 }
 
 void ModManagerDialog::DrawReplacementPopup() {
-  const bool was_open = ImGui::IsPopupOpen("Replace invalid mod_order.txt?");
+  const bool was_open = ImGui::IsPopupOpen("Replace invalid mod_order.txt?##gameplay");
   if (replacement_popup_) {
-    ImGui::OpenPopup("Replace invalid mod_order.txt?");
+    ImGui::OpenPopup("Replace invalid mod_order.txt?##gameplay");
   }
-  if (!ImGui::BeginPopupModal("Replace invalid mod_order.txt?", nullptr,
+  if (!ImGui::BeginPopupModal("Replace invalid mod_order.txt?##gameplay", nullptr,
                               ImGuiWindowFlags_AlwaysAutoResize)) {
     return;
   }
@@ -209,6 +227,376 @@ ImmediateTexture* ModManagerDialog::GetIcon(const rex::system::ModPackage& mod) 
   return result;
 }
 
+void ModManagerDialog::DrawModsSection() {
+  const auto* catalog = runtime_ ? &runtime_->mod_catalog() : nullptr;
+  const size_t installed_count = catalog ? catalog->packages.size() : 0;
+  const size_t staged_count = staged_ids_.size();
+  std::optional<std::string> lock_reason;
+  if (runtime_) {
+    lock_reason = runtime_->mod_loadout_lock_reason();
+  }
+  const bool locked = lock_reason.has_value();
+
+  if (editing_load_order_) {
+    ImGui::PushStyleColor(ImGuiCol_Text, kHeaderText);
+    ImGui::Text("Load order");
+    ImGui::PopStyleColor();
+    ImGui::TextColored(kMutedText, "Top = highest priority.");
+  } else {
+    ImGui::PushStyleColor(ImGuiCol_Text, kHeaderText);
+    ImGui::Text("%zu installed | %zu enabled", installed_count, staged_count);
+    ImGui::PopStyleColor();
+    ImGui::TextColored(kMutedText, "Enable or disable mods, then save changes.");
+    if (runtime_ && OverlayButton(imgui_drawer()->style(), "Rescan")) {
+      runtime_->RescanModCatalog();
+      ClearStaleStatus();
+    }
+    if (runtime_) {
+      ImGui::SameLine();
+      ImGui::BeginDisabled(locked);
+      if (OverlayButton(imgui_drawer()->style(), "Edit Order")) {
+        editing_load_order_ = true;
+      }
+      ImGui::EndDisabled();
+    }
+    ImGui::Separator();
+  }
+  if (locked) {
+    ImGui::TextColored(kCodeBadge, "%s", lock_reason->c_str());
+  }
+
+  const auto staged =
+      runtime_ ? runtime_->ValidateModLoadout(staged_ids_) : rex::system::ModLoadoutSelection{};
+  if (editing_load_order_) {
+    if (staged_ids_.empty()) {
+      ImGui::TextDisabled("No enabled mods.");
+    } else {
+      ImGui::BeginDisabled(locked);
+      for (size_t order = 0; order < staged_ids_.size(); ++order) {
+        const std::string& id = staged_ids_[order];
+        const auto* mod = catalog ? catalog->Find(id) : nullptr;
+        const std::string display_name = mod && !mod->display_name.empty() ? mod->display_name : id;
+        ImGui::PushID(static_cast<int>(order));
+        const float controls_width =
+            ImGui::GetFrameHeight() * 2.0f + ImGui::GetStyle().ItemSpacing.x;
+        const ImVec2 label_pos = ImGui::GetCursorScreenPos();
+        const float available_width = ImGui::GetContentRegionAvail().x;
+        const float controls_x = ImGui::GetCursorPosX() + available_width - controls_width;
+        ImGui::PushClipRect(
+            label_pos,
+            ImVec2(label_pos.x + available_width - controls_width - ImGui::GetStyle().ItemSpacing.x,
+                   label_pos.y + ImGui::GetFrameHeight()),
+            true);
+        if (mod) {
+          ImGui::Text("%zu. %s", order + 1, display_name.c_str());
+        } else {
+          ImGui::TextColored(kCodeBadge, "%zu. %s (unavailable)", order + 1, id.c_str());
+        }
+        ImGui::PopClipRect();
+        ImGui::SameLine(controls_x);
+        if (order > 0) {
+          if (ImGui::ArrowButton("##up", ImGuiDir_Up)) {
+            std::swap(staged_ids_[order], staged_ids_[order - 1]);
+            ClearStaleStatus();
+          }
+        } else {
+          ImGui::BeginDisabled();
+          ImGui::ArrowButton("##up", ImGuiDir_Up);
+          ImGui::EndDisabled();
+        }
+        ImGui::SameLine();
+        if (order + 1 < staged_ids_.size()) {
+          if (ImGui::ArrowButton("##down", ImGuiDir_Down)) {
+            std::swap(staged_ids_[order], staged_ids_[order + 1]);
+            ClearStaleStatus();
+          }
+        } else {
+          ImGui::BeginDisabled();
+          ImGui::ArrowButton("##down", ImGuiDir_Down);
+          ImGui::EndDisabled();
+        }
+        ImGui::Separator();
+        ImGui::PopID();
+      }
+      ImGui::EndDisabled();
+    }
+  } else {
+    if (catalog) {
+      bool has_nonblocking_catalog_diagnostics = false;
+      for (const auto& diagnostic : catalog->diagnostics) {
+        if (!diagnostic.blocking) {
+          has_nonblocking_catalog_diagnostics = true;
+          break;
+        }
+      }
+      if (has_nonblocking_catalog_diagnostics) {
+        for (const auto& diagnostic : catalog->diagnostics) {
+          if (!diagnostic.blocking) {
+            ImGui::TextWrapped("%s%s", DiagnosticLabel(diagnostic), diagnostic.message.c_str());
+          }
+        }
+        ImGui::Separator();
+      }
+    }
+
+    if (runtime_ && !runtime_->mod_loadout_diagnostics().empty()) {
+      ImGui::TextColored(kCodeBadge, "Current profile loadout has blocking errors:");
+      for (const auto& diagnostic : runtime_->mod_loadout_diagnostics()) {
+        if (diagnostic.line != 0) {
+          ImGui::TextWrapped("- line %zu: %s", diagnostic.line, diagnostic.message.c_str());
+        } else {
+          ImGui::TextWrapped("- %s", diagnostic.message.c_str());
+        }
+      }
+      ImGui::Separator();
+    }
+
+    if (!staged.IsValid()) {
+      ImGui::TextColored(kCodeBadge, "Selected loadout has errors:");
+      for (const auto& diagnostic : staged.diagnostics) {
+        if (diagnostic.line != 0) {
+          ImGui::TextWrapped("- line %zu: %s", diagnostic.line, diagnostic.message.c_str());
+        } else {
+          ImGui::TextWrapped("- %s", diagnostic.message.c_str());
+        }
+      }
+      ImGui::Separator();
+    }
+
+    std::vector<std::string> unavailable_staged_ids;
+    if (catalog) {
+      for (const auto& id : staged_ids_) {
+        if (!catalog->Find(id)) {
+          unavailable_staged_ids.push_back(id);
+        }
+      }
+    }
+    const bool has_unavailable_active =
+        runtime_ &&
+        std::any_of(runtime_->active_mod_states().begin(), runtime_->active_mod_states().end(),
+                    [catalog](const auto& state) { return !catalog || !catalog->Find(state.id); });
+
+    if ((!catalog || catalog->packages.empty()) && unavailable_staged_ids.empty() &&
+        !has_unavailable_active) {
+      ImGui::TextDisabled("No installed mod packages.");
+    } else {
+      for (const auto& id : unavailable_staged_ids) {
+        ImGui::PushID(("unavailable:" + id).c_str());
+        ImGui::TextColored(kCodeBadge, "Unavailable enabled package: %s", id.c_str());
+        ImGui::SameLine();
+        ImGui::BeginDisabled(locked);
+        if (OverlayButton(imgui_drawer()->style(), "remove", ImVec2(0, 0), true)) {
+          staged_ids_.erase(std::remove(staged_ids_.begin(), staged_ids_.end(), id),
+                            staged_ids_.end());
+          ClearStaleStatus();
+        }
+        ImGui::EndDisabled();
+        ImGui::PopID();
+      }
+      if (runtime_) {
+        for (const auto& active_mod : runtime_->active_mod_states()) {
+          if (!catalog || !catalog->Find(active_mod.id)) {
+            ImGui::TextColored(kHeaderText, "Active package unavailable: %s",
+                               active_mod.id.c_str());
+          }
+        }
+      }
+      if (catalog) {
+        std::vector<const rex::system::ModPackage*> sorted_packages;
+        sorted_packages.reserve(catalog->packages.size());
+        for (const auto& mod : catalog->packages) {
+          sorted_packages.push_back(&mod);
+        }
+        std::sort(
+            sorted_packages.begin(), sorted_packages.end(),
+            [](const auto* left, const auto* right) {
+              const std::string left_name = left->display_name.empty()
+                                                ? (left->id.empty() ? left->folder_name : left->id)
+                                                : left->display_name;
+              const std::string right_name =
+                  right->display_name.empty() ? (right->id.empty() ? right->folder_name : right->id)
+                                              : right->display_name;
+              if (left_name != right_name) {
+                return left_name < right_name;
+              }
+              return left->folder_name < right->folder_name;
+            });
+
+        for (const auto* mod : sorted_packages) {
+          const std::string package_id = mod->id.empty() ? mod->folder_name : mod->id;
+          const std::string package_key = mod->mod_root.generic_string();
+          ImGui::PushID(package_key.c_str());
+          bool is_staged =
+              std::find(staged_ids_.begin(), staged_ids_.end(), package_id) != staged_ids_.end();
+          ImGui::BeginDisabled(locked);
+          const bool toggled = ImGui::Checkbox("##enabled", &is_staged);
+          ImGui::EndDisabled();
+          if (toggled) {
+            ClearStaleStatus();
+            if (is_staged) {
+              staged_ids_.push_back(package_id);
+            } else {
+              staged_ids_.erase(std::remove(staged_ids_.begin(), staged_ids_.end(), package_id),
+                                staged_ids_.end());
+            }
+          }
+          ImGui::SameLine();
+          if (ImmediateTexture* icon = GetIcon(*mod)) {
+            ImGui::ImageWithBg(reinterpret_cast<ImTextureID>(icon), ImVec2(kIconSize, kIconSize),
+                               ImVec2(0, 0), ImVec2(1, 1), ImVec4(0, 0, 0, 0), ImVec4(1, 1, 1, 1));
+          } else {
+            ImGui::Dummy(ImVec2(kIconSize, kIconSize));
+          }
+          ImGui::SameLine();
+
+          ImGui::BeginGroup();
+          const std::string display_name =
+              mod->display_name.empty() ? package_id : mod->display_name;
+          ImGui::Text("%s", display_name.c_str());
+          if (!mod->version.empty()) {
+            ImGui::SameLine();
+            ImGui::TextColored(kMutedText, "v%s", mod->version.c_str());
+          }
+          if (!mod->author.empty()) {
+            ImGui::SameLine();
+            ImGui::TextColored(kMutedText, "Author: %s", mod->author.c_str());
+          }
+          if (mod->payload_kind == system::ModPayloadKind::kNative) {
+            ImGui::TextColored(kMutedText, "Native");
+          }
+          for (const auto& diagnostic : mod->diagnostics) {
+            ImGui::TextWrapped("%s%s", DiagnosticLabel(diagnostic), diagnostic.message.c_str());
+          }
+          if (!mod->description.empty()) {
+            ImGui::TextWrapped("%s", mod->description.c_str());
+          }
+          ImGui::EndGroup();
+          ImGui::Separator();
+          ImGui::PopID();
+        }
+      }
+    }
+  }
+}
+
+bool ModManagerDialog::ModsCanSave() const {
+  if (!runtime_ || runtime_->mod_loadout_lock_reason().has_value()) {
+    return false;
+  }
+  const bool has_persistable_change =
+      IsDirty() || !runtime_->mod_order_file_exists() || runtime_->mod_order_file_invalid();
+  const bool live_apply =
+      runtime_->mod_script_host() && runtime_->mod_script_host()->supports_replacement();
+  return (has_persistable_change || live_apply) &&
+         runtime_->ValidateModLoadout(staged_ids_).IsValid();
+}
+
+LoadoutStatus ModManagerDialog::ModsStatus() const {
+  if (!runtime_) {
+    return {};
+  }
+  if (!status_message_.empty()) {
+    return {LoadoutStatusKind::kSaveFailed, status_message_};
+  }
+  if (!runtime_->ValidateModLoadout(staged_ids_).IsValid()) {
+    return {IsDirty() ? LoadoutStatusKind::kValidationError : LoadoutStatusKind::kStandingError,
+            "Fix errors before saving."};
+  }
+  if (!runtime_->mod_loadout_diagnostics().empty()) {
+    return {LoadoutStatusKind::kStandingError, "Save changes to replace the invalid loadout."};
+  }
+  if (IsDirty()) {
+    return {LoadoutStatusKind::kUnsaved, "Unsaved changes"};
+  }
+  if (runtime_->restart_required()) {
+    return {LoadoutStatusKind::kRestartRequired, "Restart required for saved changes."};
+  }
+  return {};
+}
+
+void ModManagerDialog::SaveMods() {
+  if (!runtime_) {
+    return;
+  }
+  if (runtime_->mod_order_file_invalid()) {
+    replacement_popup_ = true;
+  } else {
+    ApplyStaged(false);
+  }
+}
+
+// A section's replace question must be answered before the next section saves.
+void ModManagerDialog::ContinueSaves() {
+  while (const auto section = loadout_sections::TakeNextSave(pending_saves_, AnyPromptOpen())) {
+    if (*section == 0) {
+      SaveMods();
+    } else if (asset_manager_) {
+      asset_manager_->Save();
+    }
+  }
+}
+
+void ModManagerDialog::DrawModsTab() {
+  const auto& style = imgui_drawer()->style();
+  const auto draw_header = [](const char* title) {
+    ImGui::PushStyleColor(ImGuiCol_Text, kHeaderText);
+    ImGui::Text("%s", title);
+    ImGui::PopStyleColor();
+    ImGui::Separator();
+  };
+  const float footer_height =
+      ImGui::GetFrameHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y + 16.0f;
+  ImGui::BeginChild("##mod-sections", ImVec2(0.0f, -footer_height), ImGuiChildFlags_NavFlattened);
+  ImGui::PushID("gameplay");
+  draw_header("Gameplay");
+  DrawModsSection();
+  ImGui::PopID();
+  if (asset_manager_) {
+    ImGui::Spacing();
+    ImGui::PushID("visuals");
+    draw_header("Visuals");
+    asset_manager_->DrawList(style, /*as_section=*/true);
+    ImGui::PopID();
+  }
+  ImGui::EndChild();
+
+  ImGui::Separator();
+  const bool editing = editing_load_order_ || (asset_manager_ && asset_manager_->IsEditingOrder());
+  if (editing || close_callback_) {
+    if (OverlayButton(style, "Done")) {
+      if (editing) {
+        editing_load_order_ = false;
+        if (asset_manager_) {
+          asset_manager_->EndOrderEdit();
+        }
+      } else if (RequestClose()) {
+        close_callback_();
+      }
+    }
+    ImGui::SameLine();
+  }
+
+  // Section 0 is Gameplay, section 1 is Visuals.
+  std::vector<loadout_sections::SaveState> save_states{{IsDirty(), ModsCanSave()}};
+  std::vector<LoadoutStatus> statuses{ModsStatus()};
+  if (asset_manager_) {
+    save_states.push_back({asset_manager_->IsDirty(), asset_manager_->CanSave()});
+    statuses.push_back(asset_manager_->Status());
+  }
+  const auto to_save = loadout_sections::SectionsToSave(save_states);
+  ImGui::BeginDisabled(to_save.empty());
+  if (OverlayButton(style, "Save changes")) {
+    pending_saves_ = to_save;
+  }
+  ImGui::EndDisabled();
+  const LoadoutStatus& status = loadout_sections::PickStatus(statuses);
+  if (status.kind != LoadoutStatusKind::kNone) {
+    ImGui::SameLine();
+    ImGui::TextColored(status.kind == LoadoutStatusKind::kUnsaved ? kMutedText : kCodeBadge, "%s",
+                       status.text.c_str());
+  }
+}
+
 void ModManagerDialog::OnDraw(ImGuiIO& io) {
   const float scale = imgui_drawer()->overlay_scale();
   ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, 40.0f * scale), ImGuiCond_FirstUseEver,
@@ -227,334 +615,16 @@ void ModManagerDialog::OnDraw(ImGuiIO& io) {
       open = false;
     }
     const int requested_tab =
-        OverlayTabRequest(selected_tab_, 2 + static_cast<int>(extra_panes_.size()));
+        OverlayTabRequest(selected_tab_, 1 + static_cast<int>(extra_panes_.size()));
     if (ImGui::BeginTabBar("##package-tabs")) {
       if (ImGui::BeginTabItem("Mods", nullptr,
                               requested_tab == 0 ? ImGuiTabItemFlags_SetSelected : 0)) {
         selected_tab_ = 0;
-        const auto* catalog = runtime_ ? &runtime_->mod_catalog() : nullptr;
-        const size_t installed_count = catalog ? catalog->packages.size() : 0;
-        const size_t staged_count = staged_ids_.size();
-        std::optional<std::string> lock_reason;
-        if (runtime_) {
-          lock_reason = runtime_->mod_loadout_lock_reason();
-        }
-        const bool locked = lock_reason.has_value();
-
-        if (editing_load_order_) {
-          ImGui::PushStyleColor(ImGuiCol_Text, kHeaderText);
-          ImGui::Text("Load order");
-          ImGui::PopStyleColor();
-          ImGui::TextColored(kMutedText, "Top = highest priority.");
-        } else {
-          ImGui::PushStyleColor(ImGuiCol_Text, kHeaderText);
-          ImGui::Text("%zu installed | %zu enabled", installed_count, staged_count);
-          ImGui::PopStyleColor();
-          ImGui::TextColored(kMutedText, "Enable or disable mods, then save changes.");
-          if (runtime_ && OverlayButton(imgui_drawer()->style(), "Rescan")) {
-            runtime_->RescanModCatalog();
-            ClearStaleStatus();
-          }
-          if (runtime_) {
-            ImGui::SameLine();
-            ImGui::BeginDisabled(locked);
-            if (OverlayButton(imgui_drawer()->style(), "Edit Order")) {
-              editing_load_order_ = true;
-            }
-            ImGui::EndDisabled();
-          }
-          ImGui::Separator();
-        }
-        if (locked) {
-          ImGui::TextColored(kCodeBadge, "%s", lock_reason->c_str());
-        }
-
-        const auto staged = runtime_ ? runtime_->ValidateModLoadout(staged_ids_)
-                                     : rex::system::ModLoadoutSelection{};
-        const float footer_height =
-            ImGui::GetFrameHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y + 16.0f;
-        if (editing_load_order_) {
-          ImGui::BeginChild("##modlist", ImVec2(0.0f, -footer_height),
-                            ImGuiChildFlags_NavFlattened);
-          if (staged_ids_.empty()) {
-            ImGui::TextDisabled("No enabled mods.");
-          } else {
-            ImGui::BeginDisabled(locked);
-            for (size_t order = 0; order < staged_ids_.size(); ++order) {
-              const std::string& id = staged_ids_[order];
-              const auto* mod = catalog ? catalog->Find(id) : nullptr;
-              const std::string display_name =
-                  mod && !mod->display_name.empty() ? mod->display_name : id;
-              ImGui::PushID(static_cast<int>(order));
-              const float controls_width =
-                  ImGui::GetFrameHeight() * 2.0f + ImGui::GetStyle().ItemSpacing.x;
-              const ImVec2 label_pos = ImGui::GetCursorScreenPos();
-              const float available_width = ImGui::GetContentRegionAvail().x;
-              const float controls_x = ImGui::GetCursorPosX() + available_width - controls_width;
-              ImGui::PushClipRect(label_pos,
-                                  ImVec2(label_pos.x + available_width - controls_width -
-                                             ImGui::GetStyle().ItemSpacing.x,
-                                         label_pos.y + ImGui::GetFrameHeight()),
-                                  true);
-              if (mod) {
-                ImGui::Text("%zu. %s", order + 1, display_name.c_str());
-              } else {
-                ImGui::TextColored(kCodeBadge, "%zu. %s (unavailable)", order + 1, id.c_str());
-              }
-              ImGui::PopClipRect();
-              ImGui::SameLine(controls_x);
-              if (order > 0) {
-                if (ImGui::ArrowButton("##up", ImGuiDir_Up)) {
-                  std::swap(staged_ids_[order], staged_ids_[order - 1]);
-                  ClearStaleStatus();
-                }
-              } else {
-                ImGui::BeginDisabled();
-                ImGui::ArrowButton("##up", ImGuiDir_Up);
-                ImGui::EndDisabled();
-              }
-              ImGui::SameLine();
-              if (order + 1 < staged_ids_.size()) {
-                if (ImGui::ArrowButton("##down", ImGuiDir_Down)) {
-                  std::swap(staged_ids_[order], staged_ids_[order + 1]);
-                  ClearStaleStatus();
-                }
-              } else {
-                ImGui::BeginDisabled();
-                ImGui::ArrowButton("##down", ImGuiDir_Down);
-                ImGui::EndDisabled();
-              }
-              ImGui::Separator();
-              ImGui::PopID();
-            }
-            ImGui::EndDisabled();
-          }
-          ImGui::EndChild();
-        } else {
-          if (catalog) {
-            bool has_nonblocking_catalog_diagnostics = false;
-            for (const auto& diagnostic : catalog->diagnostics) {
-              if (!diagnostic.blocking) {
-                has_nonblocking_catalog_diagnostics = true;
-                break;
-              }
-            }
-            if (has_nonblocking_catalog_diagnostics) {
-              for (const auto& diagnostic : catalog->diagnostics) {
-                if (!diagnostic.blocking) {
-                  ImGui::TextWrapped("%s%s", DiagnosticLabel(diagnostic),
-                                     diagnostic.message.c_str());
-                }
-              }
-              ImGui::Separator();
-            }
-          }
-
-          if (runtime_ && !runtime_->mod_loadout_diagnostics().empty()) {
-            ImGui::TextColored(kCodeBadge, "Current profile loadout has blocking errors:");
-            for (const auto& diagnostic : runtime_->mod_loadout_diagnostics()) {
-              if (diagnostic.line != 0) {
-                ImGui::TextWrapped("- line %zu: %s", diagnostic.line, diagnostic.message.c_str());
-              } else {
-                ImGui::TextWrapped("- %s", diagnostic.message.c_str());
-              }
-            }
-            ImGui::Separator();
-          }
-
-          if (!staged.IsValid()) {
-            ImGui::TextColored(kCodeBadge, "Selected loadout has errors:");
-            for (const auto& diagnostic : staged.diagnostics) {
-              if (diagnostic.line != 0) {
-                ImGui::TextWrapped("- line %zu: %s", diagnostic.line, diagnostic.message.c_str());
-              } else {
-                ImGui::TextWrapped("- %s", diagnostic.message.c_str());
-              }
-            }
-            ImGui::Separator();
-          }
-
-          std::vector<std::string> unavailable_staged_ids;
-          if (catalog) {
-            for (const auto& id : staged_ids_) {
-              if (!catalog->Find(id)) {
-                unavailable_staged_ids.push_back(id);
-              }
-            }
-          }
-          const bool has_unavailable_active =
-              runtime_ &&
-              std::any_of(
-                  runtime_->active_mod_states().begin(), runtime_->active_mod_states().end(),
-                  [catalog](const auto& state) { return !catalog || !catalog->Find(state.id); });
-
-          if ((!catalog || catalog->packages.empty()) && unavailable_staged_ids.empty() &&
-              !has_unavailable_active) {
-            ImGui::TextDisabled("No installed mod packages.");
-          } else {
-            ImGui::BeginChild("##modlist", ImVec2(0.0f, -footer_height),
-                              ImGuiChildFlags_NavFlattened);
-            for (const auto& id : unavailable_staged_ids) {
-              ImGui::PushID(("unavailable:" + id).c_str());
-              ImGui::TextColored(kCodeBadge, "Unavailable enabled package: %s", id.c_str());
-              ImGui::SameLine();
-              ImGui::BeginDisabled(locked);
-              if (OverlayButton(imgui_drawer()->style(), "remove", ImVec2(0, 0), true)) {
-                staged_ids_.erase(std::remove(staged_ids_.begin(), staged_ids_.end(), id),
-                                  staged_ids_.end());
-                ClearStaleStatus();
-              }
-              ImGui::EndDisabled();
-              ImGui::PopID();
-            }
-            if (runtime_) {
-              for (const auto& active_mod : runtime_->active_mod_states()) {
-                if (!catalog || !catalog->Find(active_mod.id)) {
-                  ImGui::TextColored(kHeaderText, "Active package unavailable: %s",
-                                     active_mod.id.c_str());
-                }
-              }
-            }
-            if (catalog) {
-              std::vector<const rex::system::ModPackage*> sorted_packages;
-              sorted_packages.reserve(catalog->packages.size());
-              for (const auto& mod : catalog->packages) {
-                sorted_packages.push_back(&mod);
-              }
-              std::sort(sorted_packages.begin(), sorted_packages.end(),
-                        [](const auto* left, const auto* right) {
-                          const std::string left_name =
-                              left->display_name.empty()
-                                  ? (left->id.empty() ? left->folder_name : left->id)
-                                  : left->display_name;
-                          const std::string right_name =
-                              right->display_name.empty()
-                                  ? (right->id.empty() ? right->folder_name : right->id)
-                                  : right->display_name;
-                          if (left_name != right_name) {
-                            return left_name < right_name;
-                          }
-                          return left->folder_name < right->folder_name;
-                        });
-
-              for (const auto* mod : sorted_packages) {
-                const std::string package_id = mod->id.empty() ? mod->folder_name : mod->id;
-                const std::string package_key = mod->mod_root.generic_string();
-                ImGui::PushID(package_key.c_str());
-                bool is_staged = std::find(staged_ids_.begin(), staged_ids_.end(), package_id) !=
-                                 staged_ids_.end();
-                ImGui::BeginDisabled(locked);
-                const bool toggled = ImGui::Checkbox("##enabled", &is_staged);
-                ImGui::EndDisabled();
-                if (toggled) {
-                  ClearStaleStatus();
-                  if (is_staged) {
-                    staged_ids_.push_back(package_id);
-                  } else {
-                    staged_ids_.erase(
-                        std::remove(staged_ids_.begin(), staged_ids_.end(), package_id),
-                        staged_ids_.end());
-                  }
-                }
-                ImGui::SameLine();
-                if (ImmediateTexture* icon = GetIcon(*mod)) {
-                  ImGui::ImageWithBg(reinterpret_cast<ImTextureID>(icon),
-                                     ImVec2(kIconSize, kIconSize), ImVec2(0, 0), ImVec2(1, 1),
-                                     ImVec4(0, 0, 0, 0), ImVec4(1, 1, 1, 1));
-                } else {
-                  ImGui::Dummy(ImVec2(kIconSize, kIconSize));
-                }
-                ImGui::SameLine();
-
-                ImGui::BeginGroup();
-                const std::string display_name =
-                    mod->display_name.empty() ? package_id : mod->display_name;
-                ImGui::Text("%s", display_name.c_str());
-                if (!mod->version.empty()) {
-                  ImGui::SameLine();
-                  ImGui::TextColored(kMutedText, "v%s", mod->version.c_str());
-                }
-                if (!mod->author.empty()) {
-                  ImGui::SameLine();
-                  ImGui::TextColored(kMutedText, "Author: %s", mod->author.c_str());
-                }
-                if (mod->payload_kind == system::ModPayloadKind::kNative) {
-                  ImGui::TextColored(kMutedText, "Native");
-                }
-                for (const auto& diagnostic : mod->diagnostics) {
-                  ImGui::TextWrapped("%s%s", DiagnosticLabel(diagnostic),
-                                     diagnostic.message.c_str());
-                }
-                if (!mod->description.empty()) {
-                  ImGui::TextWrapped("%s", mod->description.c_str());
-                }
-                ImGui::EndGroup();
-                ImGui::Separator();
-                ImGui::PopID();
-              }
-            }
-            ImGui::EndChild();
-          }
-        }
-        ImGui::Separator();
-        const bool has_persistable_change =
-            runtime_ &&
-            (IsDirty() || !runtime_->mod_order_file_exists() || runtime_->mod_order_file_invalid());
-        const bool live_apply = runtime_ && runtime_->mod_script_host() &&
-                                runtime_->mod_script_host()->supports_replacement();
-        const bool can_save = (has_persistable_change || live_apply) && staged.IsValid() && !locked;
-        if (editing_load_order_) {
-          if (OverlayButton(imgui_drawer()->style(), "Done")) {
-            editing_load_order_ = false;
-          }
-          ImGui::SameLine();
-        }
-        if (!can_save) {
-          ImGui::BeginDisabled();
-        }
-        if (OverlayButton(imgui_drawer()->style(), "Save changes")) {
-          if (runtime_->mod_order_file_invalid()) {
-            replacement_popup_ = true;
-          } else {
-            ApplyStaged(false);
-          }
-        }
-        if (!can_save) {
-          ImGui::EndDisabled();
-        }
-        const bool selected_loadout_invalid = runtime_ && !staged.IsValid();
-        const bool current_loadout_invalid =
-            runtime_ && !runtime_->mod_loadout_diagnostics().empty();
-        const bool has_error =
-            !status_message_.empty() || selected_loadout_invalid || current_loadout_invalid;
-        if (has_error) {
-          ImGui::SameLine();
-          if (!status_message_.empty()) {
-            ImGui::TextColored(kCodeBadge, "%s", status_message_.c_str());
-          } else if (selected_loadout_invalid) {
-            ImGui::TextColored(kCodeBadge, "Fix errors before saving.");
-          } else {
-            ImGui::TextColored(kCodeBadge, "Save changes to replace the invalid loadout.");
-          }
-        } else if (IsDirty()) {
-          ImGui::SameLine();
-          ImGui::TextColored(kMutedText, "Unsaved changes");
-        } else if (runtime_ && runtime_->restart_required()) {
-          ImGui::SameLine();
-          ImGui::TextColored(kCodeBadge, "Restart required for saved changes.");
-        }
-        ImGui::EndTabItem();
-      }
-      if (ImGui::BeginTabItem("Asset Overrides", nullptr,
-                              requested_tab == 1 ? ImGuiTabItemFlags_SetSelected : 0)) {
-        selected_tab_ = 1;
-        if (asset_manager_) {
-          asset_manager_->DrawContents(imgui_drawer()->style());
-        }
+        DrawModsTab();
         ImGui::EndTabItem();
       }
       for (size_t i = 0; i < extra_panes_.size(); ++i) {
-        const int index = 2 + static_cast<int>(i);
+        const int index = 1 + static_cast<int>(i);
         if (ImGui::BeginTabItem(extra_panes_[i]->title().c_str(), nullptr,
                                 requested_tab == index ? ImGuiTabItemFlags_SetSelected : 0)) {
           selected_tab_ = index;
@@ -579,6 +649,7 @@ void ModManagerDialog::OnDraw(ImGuiIO& io) {
   for (auto& pane : extra_panes_) {
     pane->DrawPopups(imgui_drawer()->style());
   }
+  ContinueSaves();
 }
 
 }  // namespace rex::ui

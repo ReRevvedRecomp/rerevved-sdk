@@ -8,6 +8,7 @@
 #include <rex/ui/overlay/asset_overlay_manager.h>
 
 #include <algorithm>
+#include <cstdio>
 
 #include <imgui.h>
 
@@ -56,10 +57,13 @@ AssetOverlayManagerPane::AssetOverlayManagerPane(rex::Runtime* runtime,
 
 AssetOverlayManagerPane::AssetOverlayManagerPane(AssetOverlayLoadoutSource source,
                                                  std::function<void()> close_callback)
-    : source_(std::move(source)),
-      discard_title_("Discard " + source_.kind + " changes?"),
-      replace_title_("Replace invalid " + source_.order_file + "?"),
-      close_callback_(std::move(close_callback)) {
+    : source_(std::move(source)), close_callback_(std::move(close_callback)) {
+  // The ID suffix keeps this pane's modals apart from every other pane's and the
+  // Gameplay section's, whatever their visible titles.
+  char suffix[32];
+  std::snprintf(suffix, sizeof(suffix), "##pane-%p", static_cast<const void*>(this));
+  discard_title_ = "Discard " + source_.kind + " changes?" + suffix;
+  replace_title_ = "Replace invalid " + source_.order_file + "?" + suffix;
   if (source_.catalog) {
     saved_ids_ = source_.order_ids();
     staged_ids_ = saved_ids_;
@@ -173,12 +177,60 @@ void AssetOverlayManagerPane::DrawReplacementPopup(const Style& style) {
   ImGui::EndPopup();
 }
 
+bool AssetOverlayManagerPane::CanSave() const {
+  return source_.catalog && (IsDirty() || !source_.file_exists() || source_.file_invalid()) &&
+         source_.validate(staged_ids_).IsValid();
+}
+
+void AssetOverlayManagerPane::Save() {
+  if (!source_.catalog) {
+    return;
+  }
+  if (source_.file_invalid()) {
+    replacement_popup_ = true;
+  } else {
+    ApplyStaged(false);
+  }
+}
+
+LoadoutStatus AssetOverlayManagerPane::Status() const {
+  if (!status_message_.empty()) {
+    return {LoadoutStatusKind::kSaveFailed, status_message_};
+  }
+  if (source_.catalog && !source_.validate(staged_ids_).IsValid()) {
+    return {IsDirty() ? LoadoutStatusKind::kValidationError : LoadoutStatusKind::kStandingError,
+            "Fix errors before saving."};
+  }
+  if (IsDirty()) {
+    return {LoadoutStatusKind::kUnsaved, "Unsaved changes"};
+  }
+  if (source_.catalog && source_.restart_required()) {
+    return {LoadoutStatusKind::kRestartRequired, "Restart required for saved changes."};
+  }
+  return {};
+}
+
 void AssetOverlayManagerPane::DrawContents(const Style& style) {
+  DrawList(style, false);
+  DrawFooter(style);
+}
+
+void AssetOverlayManagerPane::DrawList(const Style& style, bool as_section) {
   const auto* catalog = source_.catalog ? &source_.catalog() : nullptr;
   const auto staged =
       source_.catalog ? source_.validate(staged_ids_) : rex::system::AssetOverlayLoadoutSelection{};
   const float footer_height =
       ImGui::GetFrameHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y + 16.0f;
+  const auto begin_list = [&](const char* id) {
+    if (!as_section) {
+      ImGui::BeginChild(id, ImVec2(0.0f, -footer_height), ImGuiChildFlags_NavFlattened);
+    }
+  };
+  const auto end_list = [&]() {
+    if (!as_section) {
+      ImGui::EndChild();
+    }
+  };
 
   if (editing_priority_) {
     ImGui::PushStyleColor(ImGuiCol_Text, kHeaderText);
@@ -207,8 +259,7 @@ void AssetOverlayManagerPane::DrawContents(const Style& style) {
   }
 
   if (editing_priority_) {
-    ImGui::BeginChild("##assetpriority", ImVec2(0.0f, -footer_height),
-                      ImGuiChildFlags_NavFlattened);
+    begin_list("##assetpriority");
     if (staged_ids_.empty()) {
       ImGui::TextDisabled("No enabled %s.", source_.noun.c_str());
     }
@@ -245,9 +296,9 @@ void AssetOverlayManagerPane::DrawContents(const Style& style) {
       ImGui::Separator();
       ImGui::PopID();
     }
-    ImGui::EndChild();
+    end_list();
   } else {
-    ImGui::BeginChild("##assetlist", ImVec2(0.0f, -footer_height), ImGuiChildFlags_NavFlattened);
+    begin_list("##assetlist");
     if (!staged.IsValid()) {
       ImGui::TextColored(kErrorText, "Selected loadout has errors:");
       for (const auto& diagnostic : staged.diagnostics) {
@@ -311,13 +362,13 @@ void AssetOverlayManagerPane::DrawContents(const Style& style) {
         ImGui::PopID();
       }
     }
-    ImGui::EndChild();
+    end_list();
   }
+}
 
+void AssetOverlayManagerPane::DrawFooter(const Style& style) {
   ImGui::Separator();
-  const bool can_save = source_.catalog &&
-                        (IsDirty() || !source_.file_exists() || source_.file_invalid()) &&
-                        staged.IsValid();
+  const bool can_save = CanSave();
   if (editing_priority_) {
     if (OverlayButton(style, "Done")) {
       editing_priority_ = false;
@@ -328,24 +379,16 @@ void AssetOverlayManagerPane::DrawContents(const Style& style) {
     ImGui::BeginDisabled();
   }
   if (OverlayButton(style, "Save changes")) {
-    if (source_.file_invalid()) {
-      replacement_popup_ = true;
-    } else {
-      ApplyStaged(false);
-    }
+    Save();
   }
   if (!can_save) {
     ImGui::EndDisabled();
   }
-  if (!status_message_.empty()) {
+  const LoadoutStatus status = Status();
+  if (status.kind != LoadoutStatusKind::kNone) {
     ImGui::SameLine();
-    ImGui::TextColored(kErrorText, "%s", status_message_.c_str());
-  } else if (IsDirty()) {
-    ImGui::SameLine();
-    ImGui::TextColored(kMutedText, "Unsaved changes");
-  } else if (source_.catalog && source_.restart_required()) {
-    ImGui::SameLine();
-    ImGui::TextColored(kErrorText, "Restart required for saved changes.");
+    ImGui::TextColored(status.kind == LoadoutStatusKind::kUnsaved ? kMutedText : kErrorText, "%s",
+                       status.text.c_str());
   }
 }
 
