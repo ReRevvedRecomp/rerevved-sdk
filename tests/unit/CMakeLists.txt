@@ -10,6 +10,7 @@ add_executable(unit_tests
     ui/frame_rate_meter_test.cpp
     ui/gamepad_nav_test.cpp
     ui/notifications_test.cpp
+    ui/renderdoc_api_test.cpp
     ui/settings_rows_test.cpp
     ui/window_size_test.cpp
     graphics/draw_capture_mailbox_test.cpp
