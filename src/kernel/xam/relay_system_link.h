@@ -141,6 +141,8 @@ struct DirectOptions {
 // Local IPv4 interface endpoints with the given port. A loopback relay uses only
 // 127.0.0.1; other relays exclude loopback, link-local and virtual addresses.
 std::vector<relay::Candidate> LocalCandidates(relay::Endpoint server, uint16_t port);
+// Network order. Zero when the machine has no usable address.
+uint32_t LocalNetworkAddress();
 
 class PortTable {
  public:

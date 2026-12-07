@@ -126,6 +126,41 @@ TEST_CASE("system_link settings expose player advanced and read-only policies", 
   CHECK(flag->getter() == "Off");
 }
 
+namespace {
+uint32_t LanAddress() {
+  const std::array<uint8_t, 4> octets{192, 168, 1, 20};
+  uint32_t address = 0;
+  std::memcpy(&address, octets.data(), octets.size());
+  return address;
+}
+}  // namespace
+
+TEST_CASE("system_link direct LAN without an address uses the machine's", "[system_link]") {
+  Fixture f;
+  f.Set("system_link_lan_enabled", "true");
+  HostServices services;
+  SECTION("found") {
+    services.local_address = LanAddress;
+    FreezeConfig(f.path, [] { return rex::relay::Digest{1, 2, 3, 4, 5, 6}; }, services);
+    CHECK(CurrentConfig().error.empty());
+    CHECK(CurrentConfig().local_address == "192.168.1.20");
+    CHECK(Status() == "LAN");
+    // Only this session uses it.
+    CHECK(rex::cvar::GetFlagByName("system_link_local_address").empty());
+  }
+  SECTION("configured address wins") {
+    f.Set("system_link_local_address", "127.0.0.1");
+    services.local_address = LanAddress;
+    FreezeConfig(f.path, [] { return rex::relay::Digest{1, 2, 3, 4, 5, 6}; }, services);
+    CHECK(CurrentConfig().local_address == "127.0.0.1");
+  }
+  SECTION("no network") {
+    services.local_address = [] { return uint32_t{0}; };
+    FreezeConfig(f.path, [] { return rex::relay::Digest{1, 2, 3, 4, 5, 6}; }, services);
+    CHECK(Status() == "Online failed: no local network address found");
+  }
+}
+
 TEST_CASE("system_link invite help names save and restart", "[system_link]") {
   const auto* flag = rex::cvar::GetFlagInfo("system_link_invite");
   REQUIRE(flag);

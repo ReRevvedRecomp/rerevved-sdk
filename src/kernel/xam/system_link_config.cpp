@@ -161,7 +161,7 @@ FlagRegistrar live_invite_flag(
 FlagRegistrar lan_flag({.name = "system_link_lan_enabled",
                         .type = FlagType::Boolean,
                         .category = "Online",
-                        .description = "Enable direct LAN System Link (requires a local address)",
+                        .description = "Enable direct LAN System Link",
                         .setter =
                             [](std::string_view value) {
                               if (value == "true" || value == "1" || value == "yes")
@@ -488,8 +488,19 @@ void FreezeConfig(const std::filesystem::path& config_path, RandomSource random,
   if (config.mode != Mode::kOff && config.profile_name.empty())
     config.profile_name = fmt::format("Player-{:04X}", config.xuid & 0xFFFF);
   if (config.error.empty() && config.mode == Mode::kLan) {
+    // The chosen address lasts for this session; the saved setting stays empty.
+    if (config.local_address.empty()) {
+      if (const uint32_t ipv4 = host.local_address()) {
+        const auto* octets = reinterpret_cast<const uint8_t*>(&ipv4);
+        config.local_address =
+            fmt::format("{}.{}.{}.{}", octets[0], octets[1], octets[2], octets[3]);
+        REXLOG_INFO("System Link: direct LAN uses local address {}", config.local_address);
+      }
+    }
     lan::LanSystemLinkState validation;
-    if (!validation.Configure(config.local_address, config.xuid))
+    if (config.local_address.empty())
+      config.error = "no local network address found";
+    else if (!validation.Configure(config.local_address, config.xuid))
       config.error = "bad LAN settings";
   }
   if (host_started && !config.error.empty()) {

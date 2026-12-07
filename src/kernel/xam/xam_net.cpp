@@ -59,7 +59,7 @@
 #endif
 
 REXCVAR_DEFINE_STRING(system_link_local_address, "", "Online",
-                      "Selected local IPv4 address for direct LAN System Link")
+                      "Local IPv4 address for direct LAN System Link (empty selects one)")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_UINT64(system_link_xuid, 0, "Online",
                       "Local profile pseudonym used by direct LAN System Link")

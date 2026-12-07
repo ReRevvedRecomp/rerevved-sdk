@@ -347,6 +347,27 @@ std::vector<relay::Candidate> LocalCandidates(relay::Endpoint server, uint16_t p
   return result;
 }
 
+uint32_t LocalNetworkAddress() {
+  Winsock winsock;
+  if (!winsock.ready)
+    return 0;
+  // TEST-NET-1 stands for any remote host. Connecting a UDP socket sends
+  // nothing; it only makes the system choose the route's source address.
+  const relay::Endpoint remote{htonl(0xc0000201), 9};
+  Socket probe;
+  auto address = Address(remote);
+  AddressSize size = sizeof(address);
+  if (probe.Open(htonl(INADDR_ANY)) &&
+      ::connect(probe.handle, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0 &&
+      ::getsockname(probe.handle, reinterpret_cast<sockaddr*>(&address), &size) == 0) {
+    const auto host = ntohl(address.sin_addr.s_addr);
+    if (host && (host >> 24) != 127 && (host >> 16) != 0xa9fe)
+      return address.sin_addr.s_addr;
+  }
+  const auto candidates = LocalCandidates(remote, 0);
+  return candidates.empty() ? 0 : candidates.front().ipv4;
+}
+
 bool IsVirtualAddress(uint32_t ipv4) {
   return (ntohl(ipv4) & 0xfffe0000u) == 0xc6120000u;
 }

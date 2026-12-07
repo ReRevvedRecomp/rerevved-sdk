@@ -22,7 +22,7 @@ The client is disabled by default. F4 exposes these settings in `Online`:
 | `system_link_profile_name` | Player | Empty | Optional player name |
 | `system_link_lan_enabled` | Player | `false` | Direct LAN mode |
 | `system_link_xuid` | Advanced | `0` | Automatic identity or an explicit per-player XUID |
-| `system_link_local_address` | Advanced | Empty | Selected direct-LAN IPv4 address |
+| `system_link_local_address` | Advanced | Empty | Direct-LAN IPv4 address; empty selects the machine's network address |
 | `system_link_server_address` | Advanced | Empty | Explicit online server host:port |
 | `system_link_server_room` | Advanced | Empty | Explicit online server room |
 | `system_link_server_password_file` | Advanced | Empty | Explicit path to the online server password file |
