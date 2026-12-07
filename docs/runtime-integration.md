@@ -244,10 +244,10 @@ Reset only when the binding differs from its default.
 
 `ReXApp::OnConfigureModManager` runs each time the mod manager opens. Add an
 `ui::AssetOverlayLoadoutSource` (`rex/ui/overlay/asset_overlay_manager.h`) to
-its list to show another loadout tab after Asset Overrides: a catalog of
+its list to show another loadout tab after the Mods tab: a catalog of
 asset-overlay style packages with its own order file, edited with the same
-enable, order, save and restart behavior as Asset Overrides. Every callback of
-the source is required.
+enable, order, save and restart behavior as the Visuals list on the Mods tab.
+Every callback of the source is required.
 
 `SettingsLayout::float_decimals` maps a Double cvar name to fixed decimal places
 (0 through 17); an absent or invalid entry keeps four decimals. The editor seeds

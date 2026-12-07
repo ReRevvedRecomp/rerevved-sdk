@@ -48,12 +48,19 @@ class ModManagerDialog : public ImGuiDialog {
  private:
   ImmediateTexture* GetIcon(const rex::system::ModPackage& mod);
   bool IsDirty() const;
-  // False if a dirty pane after Mods opened its discard confirmation.
+  // False if a dirty pane after Gameplay opened its discard confirmation.
   bool RequestPanesClose();
   void ClearStaleStatus();
   void DrawDiscardPopup();
   void DrawReplacementPopup();
   void ApplyStaged(bool replace_invalid_current);
+  void DrawModsTab();
+  void DrawModsSection();
+  bool ModsCanSave() const;
+  LoadoutStatus ModsStatus() const;
+  void SaveMods();
+  void ContinueSaves();
+  bool AnyPromptOpen() const;
 
   ImmediateDrawer* immediate_drawer_ = nullptr;
   rex::Runtime* runtime_ = nullptr;
@@ -67,6 +74,8 @@ class ModManagerDialog : public ImGuiDialog {
   bool discard_popup_ = false;
   bool replacement_popup_ = false;
   std::string status_message_;
+  // Sections still to save; a section waits while an earlier one asks a question.
+  std::vector<size_t> pending_saves_;
 };
 
 }  // namespace rex::ui

@@ -188,7 +188,7 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
   /// audience overrides and labels; leaving it empty keeps the category tree.
   virtual void OnConfigureSettings(ui::SettingsLayout& layout) { (void)layout; }
 
-  /// On each mod manager opening, add sources to `tabs` after Asset Overrides.
+  /// On each mod manager opening, add sources to `tabs` after the Mods tab.
   virtual void OnConfigureModManager(std::vector<ui::AssetOverlayLoadoutSource>& tabs) {
     (void)tabs;
   }
