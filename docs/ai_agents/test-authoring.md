@@ -48,9 +48,7 @@ Pick the first level that can detect the defect:
 
 Choose representatives by branch, format, byte boundary, and ownership route.
 Keep every explicitly admitted texture tuple and its independent expected
-extents in a data matrix. See the
-[Prepared tests](../../tests/unit/graphics/prepared_resource_input_test.cpp)
-for separate linear, tiled, and cube families.
+extents in a data matrix.
 
 Repeat an integrated scenario only for a distinct mechanism. Do not multiply
 every socket failure by every room or profile. Preserve separate checks for
@@ -70,8 +68,6 @@ Do not initialize another guest `Memory` there. Initialization and name
 collision checks live in the separate `guest_memory_section_tests` executable.
 
 Reuse existing builders and fakes, but keep expected literals visible.
-The [Prepared helper](../../tests/unit/graphics/prepared_frame_input_test_support.h)
-owns borrowed spans for its draw and copy checks.
 
 Restore cvars, observers, and test hooks after each case. Give file fixtures
 unique paths and release their resources even when a requirement fails.
@@ -91,8 +87,7 @@ ctest --preset win-amd64-local-fast --output-on-failure --no-tests=error
 
 Run the full applicable suite for behavior changes.
 Tag cases that bind wildcard or non-loopback addresses `[.network]`;
-`REXGLUE_NETWORK_TESTS=ON` registers them. GPU presenter checks require
-`REX_RUN_D3D12_GPU_TESTS=1`; inspect skips before claiming coverage.
+`REXGLUE_NETWORK_TESTS=ON` registers them.
 [PowerPC tests](../../tests/ppc/CMakeLists.txt) generate cases from assembly.
 Edit their inputs. [Unix CI](../../.github/workflows/_build-platform.yaml)
 runs the mod-plugin selection.

@@ -7,8 +7,8 @@
  *
  * To enable Rich Presence, create an Application at
  * https://discord.com/developers/applications and pass its Application ID to
- * Start(). Upload artwork there and reference asset names via SetLargeImage /
- * SetSmallImage.
+ * Start(). Upload artwork there and reference asset names via the image keys
+ * of the Presence passed to Start() or SetPresence().
  *
  * @license     BSD 3-Clause License
  *              See LICENSE file in the project root for full license text.
@@ -39,12 +39,6 @@ void Start(const char* client_id, const Presence& initial = {});
 
 // Replaces the entire presence
 void SetPresence(const Presence& p);
-
-// Per-field setters for incremental updates (avoids constructing a full Presence).
-void SetDetails(const std::string& details);
-void SetState(const std::string& state);
-void SetLargeImage(const std::string& key, const std::string& text = "");
-void SetSmallImage(const std::string& key, const std::string& text = "");
 
 // Party and join secret, kept apart from Presence and merged into every
 // activity update as party.id, party.size [size, max] and secrets.join. An

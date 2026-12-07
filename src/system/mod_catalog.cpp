@@ -250,8 +250,10 @@ ModPackage ParsePackage(const std::filesystem::path& mod_root, std::string_view 
   }
 
   const auto script_version = table["manifest_version"].value<int64_t>();
-  const bool script = table["manifest_version"].is_integer() && script_version && *script_version == kModManifestVersionScript;
-  if (script) package.payload_kind = ModPayloadKind::kLua;
+  const bool script = table["manifest_version"].is_integer() && script_version &&
+                      *script_version == kModManifestVersionScript;
+  if (script)
+    package.payload_kind = ModPayloadKind::kLua;
   for (const auto& [key, value] : table) {
     if (key != "manifest_version" && key != "mod" && !(script && key == "payload")) {
       AddDiagnostic(package, ModDiagnosticSeverity::kWarning, false,
@@ -294,7 +296,8 @@ ModPackage ParsePackage(const std::filesystem::path& mod_root, std::string_view 
   valid = ReadRequiredString(*mod_table, "id", package.id, package) && valid;
   valid = ReadRequiredString(*mod_table, "name", package.display_name, package) && valid;
   valid = ReadRequiredString(*mod_table, "version", package.version, package) && valid;
-  if (!script) valid = ReadRequiredString(*mod_table, "code", package.code, package) && valid;
+  if (!script)
+    valid = ReadRequiredString(*mod_table, "code", package.code, package) && valid;
   valid = ReadOptionalString(*mod_table, "author", package.author, package) && valid;
   valid = ReadOptionalString(*mod_table, "description", package.description, package) && valid;
   const auto* min_game_version = FindNode(*mod_table, "min_game_version");
@@ -644,14 +647,14 @@ ModPackage* ModCatalog::Find(std::string_view id) {
   return it == packages.end() ? nullptr : &*it;
 }
 
-void ModCatalog::SetDesired(std::string_view id, bool desired_state, std::optional<size_t> order) {
+void ModCatalog::SetDesired(std::string_view id, bool desired_state) {
   if (auto* package = Find(id)) {
     package->desired = desired_state;
-    package->desired_order = desired_state ? order : std::nullopt;
   }
 }
 
-void ModCatalog::SetActive(std::string_view id, bool active_state, std::optional<size_t> order) noexcept {
+void ModCatalog::SetActive(std::string_view id, bool active_state,
+                           std::optional<size_t> order) noexcept {
   if (auto* package = Find(id)) {
     package->active = active_state;
     package->active_order = active_state ? order : std::nullopt;
@@ -668,7 +671,8 @@ void ModCatalog::MarkLoadFailed(std::string_view id, std::string message) {
 }
 
 ModCatalog DiscoverModCatalog(const std::filesystem::path& mods_root, std::string_view game_version,
-                              uint32_t host_plugin_abi, std::span<const ModScriptContract> contracts) {
+                              uint32_t host_plugin_abi,
+                              std::span<const ModScriptContract> contracts) {
   ModCatalog catalog;
   catalog.mods_root = mods_root;
 
@@ -704,7 +708,8 @@ ModCatalog DiscoverModCatalog(const std::filesystem::path& mods_root, std::strin
   });
   catalog.packages.reserve(entries.size());
   for (const auto& entry : entries) {
-    catalog.packages.push_back(ParsePackage(entry.path(), game_version, host_plugin_abi, contracts));
+    catalog.packages.push_back(
+        ParsePackage(entry.path(), game_version, host_plugin_abi, contracts));
   }
   return catalog;
 }

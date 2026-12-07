@@ -20,13 +20,8 @@ struct GameDataSelectorSettings {
   /// default_xex_sha256 is empty.
   std::vector<std::string> alternate_default_xex_sha256;
 
-  /// SHA-256 hex string for the title-update package file. If non-empty, a
-  /// title update is required.
-  std::string title_update_sha256;
-
   /// Optional SHA-256 for a raw default.xexp beside default.xex. The loader
-  /// applies it directly, without an update: device or STFS package. Mutually
-  /// exclusive with title_update_sha256.
+  /// applies it directly, without an update: device or STFS package.
   std::string sibling_xexp_sha256;
 
   /// Config file the resolved game_data_root is written back to, so the user
@@ -52,7 +47,6 @@ struct GameDataSelectorSettings {
 ///     if (!rex::ReXApp::SetupEnvironment()) return false;
 ///     rex::system::GameDataSelectorSettings settings;
 ///     settings.default_xex_sha256 = "aabb...";
-///     settings.title_update_sha256 = "ccdd...";
 ///     return rex::system::GameDataSelector::EnsureGameData(settings);
 ///   }
 /// @endcode

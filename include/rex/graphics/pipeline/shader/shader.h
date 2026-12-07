@@ -717,22 +717,6 @@ class Shader {
     ParsedTextureFetchInstruction fetch_instr;
   };
 
-  struct PreparedTextureBinding {
-    uint32_t fetch_constant;
-    bool is_signed;
-  };
-  struct PreparedSamplerBinding {
-    uint32_t fetch_constant;
-    ParsedTextureFetchInstruction::SamplerOverrides sampler;
-  };
-  // CPU-only descriptor ordering for ordinary nonstacked 2D sample demand.
-  // Consumes immutable analyzed instructions, never translated binding state.
-  // Failure clears the output rather than publishing a partial binding layout.
-  static bool PrepareTextureBindings(const std::vector<TextureBinding>& bindings,
-                                     bool is_pixel_shader,
-                                     std::vector<PreparedTextureBinding>& output,
-                                     std::vector<PreparedSamplerBinding>& samplers);
-
   struct ConstantRegisterMap {
     // Bitmap of all kConstantFloat registers read by the shader.
     // Any shader can only read up to 256 of the 512, and the base is dependent

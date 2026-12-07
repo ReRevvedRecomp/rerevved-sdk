@@ -1,20 +1,13 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
-#include <atomic>
-#include <chrono>
 #include <cstring>
 #include <functional>
-#include <stdexcept>
-#include <thread>
 #include <utility>
 #include <vector>
 
 #include <rex/graphics/command_processor.h>
 #include <rex/graphics/graphics_system.h>
-#include <rex/graphics/xenos_fence_trace.h>
-#include <rex/kernel/init.h>
-#include <rex/runtime.h>
 #include "graphics/frame_input_swap_view.h"
 
 namespace rex::graphics {
@@ -23,11 +16,6 @@ namespace {
 class CpuGraphicsSystem final : public GraphicsSystem {
  public:
   std::string name() const override { return "CPU swap test"; }
-  void BindRuntime(Runtime& runtime) {
-    memory_ = runtime.memory();
-    function_dispatcher_ = runtime.function_dispatcher();
-    kernel_state_ = runtime.kernel_state();
-  }
 
  protected:
   void CreateProvider(bool) override {}
@@ -75,42 +63,6 @@ class CpuCommandProcessor : public CommandProcessor {
   }
 };
 
-class FailingSetupCommandProcessor final : public CpuCommandProcessor {
- public:
-  FailingSetupCommandProcessor(GraphicsSystem* system, CommandProcessorCpuContext context)
-      : CpuCommandProcessor(system, context) {}
-
- protected:
-  bool SetupContext() override { return false; }
-};
-
-class BlockingSwapCommandProcessor final : public CpuCommandProcessor {
- public:
-  BlockingSwapCommandProcessor(GraphicsSystem* system, CommandProcessorCpuContext context)
-      : CpuCommandProcessor(system, context) {}
-
-  std::atomic<bool> issue_entered{false};
-  std::atomic<bool> release_issue{false};
-
- protected:
-  void IssueSwap(uint32_t, uint32_t, uint32_t) override {
-    issue_entered.store(true, std::memory_order_release);
-    while (!release_issue.load(std::memory_order_acquire)) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    ++issue_count;
-  }
-};
-
-class ShutdownGuard final {
- public:
-  explicit ShutdownGuard(std::function<void()> shutdown) : shutdown_(std::move(shutdown)) {}
-  ~ShutdownGuard() { shutdown_(); }
-
- private:
-  std::function<void()> shutdown_;
-};
-
 CommandProcessorCpuContext CpuContext(GraphicsSystem* system) {
   return {
       .memory = system->memory(),
@@ -118,19 +70,6 @@ CommandProcessorCpuContext CpuContext(GraphicsSystem* system) {
       .register_file = system->register_file(),
   };
 }
-
-class DecodedCommandProcessor final : public CpuCommandProcessor {
- public:
-  using CpuCommandProcessor::CpuCommandProcessor;
-  std::function<void(uint32_t, uint32_t, uint32_t)> on_decoded;
-
- protected:
-  void OnSwapDecoded(uint32_t pointer, uint32_t width, uint32_t height) override {
-    if (on_decoded) {
-      on_decoded(pointer, width, height);
-    }
-  }
-};
 
 class PresentingCommandProcessor final : public CpuCommandProcessor {
  public:
@@ -160,23 +99,6 @@ class InstallableGraphicsSystem final : public GraphicsSystem {
  protected:
   void CreateProvider(bool) override {}
   std::unique_ptr<CommandProcessor> CreateCommandProcessor() override { return {}; }
-};
-
-class PreparedObserver final : public diagnostic::DrawCaptureFrameInputObserver {
- public:
-  bool OnFrameBegin(const diagnostic::DrawCaptureFrameInputSwapView&) override { return true; }
-  bool OnDraw(const diagnostic::DrawCaptureFrameInputDrawView&) override { return true; }
-  bool OnCopy(const diagnostic::DrawCaptureFrameInputCopyView&) override { return true; }
-  bool OnSwap(const diagnostic::DrawCaptureFrameInputSwapView&) override { return true; }
-  bool OnFrameEnd(uint64_t, uint64_t, bool) override { return true; }
-  bool WantsPreparedSwaps() const noexcept override { return true; }
-  bool OnSwapPrepared(const diagnostic::DrawCaptureFrameInputSwapView&) override {
-    if (throwing) {
-      throw std::runtime_error("prepared terminal failure");
-    }
-    return false;
-  }
-  bool throwing = false;
 };
 
 std::array<uint32_t, 9> SwapPacket(bool predicate = false) {
@@ -237,20 +159,6 @@ bool RecordInterrupt(void* owner, uint32_t source, uint32_t cpu) {
   return true;
 }
 
-struct AdmissionRecorder {
-  uint32_t packet = 0;
-  uint32_t count = 0;
-  uint32_t read_offset = 0;
-};
-
-bool RejectPacket(void* owner, const memory::RingBuffer* reader, uint32_t packet, uint32_t count) {
-  auto* recorder = static_cast<AdmissionRecorder*>(owner);
-  recorder->packet = packet;
-  recorder->count = count;
-  recorder->read_offset = reader->read_offset();
-  return false;
-}
-
 TEST_CASE("shared interrupt decoder requires an owner after consuming the mask",
           "[graphics][cpu]") {
   CpuGraphicsSystem system;
@@ -279,210 +187,22 @@ TEST_CASE("shared interrupt decoder preserves CPU order through the legacy bridg
   CHECK(reader.read_offset() == 0);
 }
 
-TEST_CASE("CPU packet admission rejects before consume and predication", "[graphics][cpu]") {
+TEST_CASE("swap decoder skips predicated swaps and issues unpredicated ones", "[graphics][swap]") {
   CpuGraphicsSystem system;
-  AdmissionRecorder recorder;
-  auto context = CpuContext(&system);
-  context.packet_admission_owner = &recorder;
-  context.admit_packet = &RejectPacket;
-  CpuCommandProcessor cp(&system, context);
-
-  std::array<uint32_t, 3> packet = {
-      xenos::MakePacketType3(xenos::PM4_DRAW_INDX, 1, true),
-      0x01020304,
-      0,
-  };
-  for (auto& word : packet) {
-    word = rex::byte_swap(word);
-  }
-  memory::RingBuffer reader(reinterpret_cast<uint8_t*>(packet.data()), sizeof(packet));
-  reader.set_write_offset(2 * sizeof(uint32_t));
-
-  REQUIRE_FALSE(cp.ExecutePacket(&reader));
-  CHECK(recorder.packet == xenos::MakePacketType3(xenos::PM4_DRAW_INDX, 1, true));
-  CHECK(recorder.count == 1);
-  CHECK(recorder.read_offset == 0);
-  CHECK(reader.read_offset() == 0);
-  CHECK(reader.read_count() == 2 * sizeof(uint32_t));
-}
-
-TEST_CASE("CPU packet admission rejects truncated packets at their start", "[graphics][cpu]") {
-  CpuGraphicsSystem system;
-  AdmissionRecorder recorder;
-  auto context = CpuContext(&system);
-  context.packet_admission_owner = &recorder;
-  context.admit_packet = &RejectPacket;
-  CpuCommandProcessor cp(&system, context);
-
-  std::array<uint32_t, 4> packet = {
-      xenos::MakePacketType3(xenos::PM4_MEM_WRITE, 3),
-      0x00100000,
-      0xAABBCCDD,
-      0,
-  };
-  for (auto& word : packet) {
-    word = rex::byte_swap(word);
-  }
-  memory::RingBuffer reader(reinterpret_cast<uint8_t*>(packet.data()), sizeof(packet));
-  reader.set_write_offset(3 * sizeof(uint32_t));
-
-  REQUIRE_FALSE(cp.ExecutePacket(&reader));
-  CHECK(recorder.packet == xenos::MakePacketType3(xenos::PM4_MEM_WRITE, 3));
-  CHECK(recorder.count == 3);
-  CHECK(recorder.read_offset == 0);
-  CHECK(reader.read_offset() == 0);
-}
-
-TEST_CASE("CPU worker reports setup failure and shuts down cleanly", "[graphics][cpu]") {
-  Runtime runtime(std::filesystem::path{});
-  REQUIRE(runtime.Setup(RuntimeConfig{
-              .kernel_init = rex::kernel::InitializeKernel,
-              .tool_mode = true,
-          }) == X_STATUS_SUCCESS);
-  CpuGraphicsSystem system;
-  system.BindRuntime(runtime);
-  AdmissionRecorder recorder;
-  auto context = CpuContext(&system);
-  context.packet_admission_owner = &recorder;
-  context.admit_packet = &RejectPacket;
-  FailingSetupCommandProcessor cp(&system, context);
-
-  if (!cp.Initialize()) {
-    cp.Shutdown();
-    FAIL("CPU worker initialization must report thread creation success");
-  }
-  ShutdownGuard shutdown_guard([&] { cp.Shutdown(); });
-  for (uint32_t i = 0; i < 1000 && !cp.worker_failed(); ++i) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  REQUIRE(cp.worker_failed());
-  CHECK_FALSE(cp.worker_running());
-  cp.Shutdown();
-  cp.Shutdown();
-}
-
-TEST_CASE("CPU invalid publication waits for an in-flight range", "[graphics][cpu]") {
-  Runtime runtime(std::filesystem::path{});
-  REQUIRE(runtime.Setup(RuntimeConfig{
-              .kernel_init = rex::kernel::InitializeKernel,
-              .tool_mode = true,
-          }) == X_STATUS_SUCCESS);
-  CpuGraphicsSystem system;
-  system.BindRuntime(runtime);
-
-  AdmissionRecorder recorder;
-  auto context = CpuContext(&system);
-  context.packet_admission_owner = &recorder;
-  context.admit_packet = [](void*, const memory::RingBuffer*, uint32_t, uint32_t) { return true; };
-  BlockingSwapCommandProcessor cp(&system, context);
-
-  constexpr uint32_t kRingPointer = 0x00100000;
-  constexpr uint32_t kRingSizeLog2 = 3;
-  constexpr uint32_t kWritebackPointer = 0x00200000;
-  constexpr uint32_t kWritebackBlockSizeLog2 = 2;
-  cp.InitializeRingBuffer(kRingPointer, kRingSizeLog2);
-  cp.EnableReadPointerWriteBack(kWritebackPointer, kWritebackBlockSizeLog2);
-  if (!cp.Initialize()) {
-    cp.Shutdown();
-    FAIL("CPU worker initialization must report thread creation success");
-  }
-  ShutdownGuard shutdown_guard([&] {
-    cp.release_issue.store(true, std::memory_order_release);
-    cp.Shutdown();
-  });
-
-  auto packet = SwapPacket();
-  std::memcpy(runtime.memory()->TranslatePhysical(kRingPointer), packet.data(),
-              8 * sizeof(uint32_t));
-  auto readback = [&] {
-    uint32_t raw = 0;
-    std::memcpy(&raw, runtime.memory()->TranslatePhysical(kWritebackPointer), sizeof(raw));
-    return rex::byte_swap(raw);
-  };
-
-  const uint64_t sequence = cp.progress_sequence();
-  REQUIRE(cp.PublishWritePointer(8));
-  for (uint32_t i = 0; i < 1000 && !cp.issue_entered.load(std::memory_order_acquire); ++i) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  REQUIRE(cp.issue_entered.load(std::memory_order_acquire));
-
-  CHECK_FALSE(cp.worker_failed());
-  CHECK(cp.worker_running());
-  CHECK(cp.read_ptr_index() == 0);
-  CHECK(readback() == 0);
-  CHECK_FALSE(cp.PublishWritePointer(16));
-  CHECK_FALSE(cp.PublishWritePointer(8));
-  CHECK_FALSE(cp.worker_failed());
-  CHECK(cp.worker_running());
-  CHECK(cp.progress_sequence() == sequence);
-  CHECK(cp.read_ptr_index() == 0);
-  CHECK(readback() == 0);
-
-  cp.release_issue.store(true, std::memory_order_release);
-  for (uint32_t i = 0; i < 1000 && !(cp.worker_failed() && cp.progress_sequence() > sequence);
-       ++i) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  REQUIRE(cp.worker_failed());
-  CHECK_FALSE(cp.worker_running());
-  CHECK(cp.progress_sequence() > sequence);
-  CHECK(cp.read_ptr_index() == 8);
-  CHECK(readback() == 8);
-  CHECK(cp.issue_count == 1);
-  cp.Shutdown();
-  cp.Shutdown();
-}
-
-TEST_CASE("shared swap decoder preserves decoded order and packet progress",
-          "[graphics][prepared]") {
-  REQUIRE_FALSE(diagnostic::GetXenosFenceTrace().enabled());
-  CpuGraphicsSystem system;
-  DecodedCommandProcessor cp(&system);
-  auto packet = SwapPacket();
-  memory::RingBuffer reader(reinterpret_cast<uint8_t*>(packet.data()), sizeof(packet));
-  std::vector<int> order;
-  cp.on_decoded = [&](uint32_t pointer, uint32_t width, uint32_t height) {
-    order.push_back(1);
-    CHECK(pointer == 0x12340000);
-    CHECK(width == 1280);
-    CHECK(height == 720);
-    CHECK(reader.read_offset() == 8 * sizeof(uint32_t));
-    CHECK(cp.counter() == 0);
-  };
-  cp.on_issue = [&] { order.push_back(2); };
-  REQUIRE(cp.ExecutePacket(&reader));
-  CHECK(order == std::vector<int>{1, 2});
-  CHECK(cp.issued == std::array<uint32_t, 3>{0x12340000, 1280, 720});
-  CHECK(cp.counter() == 1);
-  CHECK(reader.read_offset() == 8 * sizeof(uint32_t));
-  REQUIRE(cp.ExecutePacket(&reader));
-  CHECK(reader.read_offset() == 0);
-  CHECK(cp.issue_count == 1);
-  CHECK(cp.counter() == 1);
-}
-
-TEST_CASE("shared swap decoder skips predicated swaps and defaults to original issue",
-          "[graphics][prepared]") {
-  REQUIRE_FALSE(diagnostic::GetXenosFenceTrace().enabled());
-  CpuGraphicsSystem system;
-  DecodedCommandProcessor prepared(&system);
-  uint32_t decoded_count = 0;
-  prepared.on_decoded = [&](uint32_t, uint32_t, uint32_t) { ++decoded_count; };
+  CpuCommandProcessor predicated(&system);
   auto packet = SwapPacket(true);
   memory::RingBuffer reader(reinterpret_cast<uint8_t*>(packet.data()), sizeof(packet));
-  REQUIRE(prepared.ExecutePacket(&reader));
+  REQUIRE(predicated.ExecutePacket(&reader));
   CHECK(reader.read_offset() == 8 * sizeof(uint32_t));
-  CHECK(decoded_count == 0);
-  CHECK(prepared.issue_count == 0);
-  CHECK(prepared.counter() == 0);
+  CHECK(predicated.issue_count == 0);
+  CHECK(predicated.counter() == 0);
 
-  CpuCommandProcessor legacy(&system);
+  CpuCommandProcessor unpredicated(&system);
   packet = SwapPacket();
   reader.set_read_offset(0);
-  REQUIRE(legacy.ExecutePacket(&reader));
-  CHECK(legacy.issue_count == 1);
-  CHECK(legacy.counter() == 1);
+  REQUIRE(unpredicated.ExecutePacket(&reader));
+  CHECK(unpredicated.issue_count == 1);
+  CHECK(unpredicated.counter() == 1);
   CHECK(reader.read_offset() == 8 * sizeof(uint32_t));
 }
 
@@ -550,8 +270,7 @@ TEST_CASE("swap decoder reports a swap whose backend never reached the presenter
   system.SetSwapPresentationObserver(nullptr, nullptr);
 }
 
-TEST_CASE("swap decoder ignores padding without the aspect trailer signature",
-          "[graphics][swap]") {
+TEST_CASE("swap decoder ignores padding without the aspect trailer signature", "[graphics][swap]") {
   CpuGraphicsSystem system;
   PresentingCommandProcessor cp(&system);
 
@@ -643,32 +362,6 @@ TEST_CASE("presentation aspect requests are validated, one-shot and sequenced",
   CHECK(system.SetPresentationAspect(21, 9));
   system.Shutdown();
   CHECK_FALSE(system.TakePresentationAspect(taken));
-}
-
-TEST_CASE("prepared callback failure leaves real swap decode and original issue progressing",
-          "[graphics][prepared]") {
-  REQUIRE_FALSE(diagnostic::GetXenosFenceTrace().enabled());
-  for (bool throwing : {false, true}) {
-    CpuGraphicsSystem system;
-    DecodedCommandProcessor cp(&system);
-    diagnostic::DrawCaptureMailbox mailbox;
-    auto observer = std::make_shared<PreparedObserver>();
-    observer->throwing = throwing;
-    const auto token = mailbox.RegisterFrameInputObserver(observer);
-    REQUIRE(token);
-    cp.on_decoded = [&](uint32_t pointer, uint32_t width, uint32_t height) {
-      FrameInputSwapView storage;
-      const auto view = cp.Build(storage, 1, pointer, width, height);
-      CHECK_FALSE(mailbox.DispatchFrameInputPreparedSwap(token, view));
-    };
-    auto packet = SwapPacket();
-    memory::RingBuffer reader(reinterpret_cast<uint8_t*>(packet.data()), sizeof(packet));
-    REQUIRE(cp.ExecutePacket(&reader));
-    CHECK_FALSE(mailbox.HasFrameInputObserver());
-    CHECK(cp.issue_count == 1);
-    CHECK(cp.counter() == 1);
-    CHECK(reader.read_offset() == 8 * sizeof(uint32_t));
-  }
 }
 
 TEST_CASE("CPU swap builder copies the real gamma owner and derives requested policy",

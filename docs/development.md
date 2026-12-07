@@ -82,12 +82,11 @@ and why.
 ctest --preset win-amd64-release -R "relay|invite|system_link|lan|[Ll]ive|Discord" --output-on-failure --no-tests=error
 ```
 
-- Installed SDK surface: the [CPU
-  consumer](../tests/installed_cpu_consumer/README.md) checks the installed
-  runtime without source injection. Its optional plugin ABI check needs a
-  Windows plugin built with both D3D12 and Vulkan, unlike the default Windows
-  configuration. The check does not initialize a renderer or validate title
-  runtime behavior.
+- Installed SDK surface: the [plugin ABI
+  check](../tests/installed_cpu_consumer/README.md) validates the installed
+  runtime without source injection. It needs a Windows plugin built with both
+  D3D12 and Vulkan, unlike the default Windows configuration. The check does
+  not initialize a renderer or validate title runtime behavior.
 - Public API or ABI: rebuild the SDK and consumers, validate the installed
   package, and follow [maintenance policy](MAINTAINING.md) before repinning.
 

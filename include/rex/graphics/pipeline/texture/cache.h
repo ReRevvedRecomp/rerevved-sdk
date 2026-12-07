@@ -168,13 +168,6 @@ class TextureCache {
   diagnostic::DrawCaptureGuestMemoryVersion GetActiveTextureGuestMemoryVersion(
       uint32_t fetch_constant_index, bool is_signed) const;
 
-  // Read-only metadata from the current fetch, independent of RequestTextures.
-  // Only ordinary nonstacked 2D layouts whose legacy view covers the canonical
-  // cache ranges are admitted. This creates no texture, upload, descriptor or
-  // watch; the caller must prove readability and CPU ownership of required data.
-  bool PrepareFrameInputTexture(const xenos::xe_gpu_texture_fetch_t& fetch,
-                                diagnostic::DrawCaptureFrameInputTextureView& view) const;
-
  protected:
   struct TextureKey {
     // Dimensions minus 1 are stored similarly to how they're stored in fetch
@@ -627,9 +620,8 @@ class TextureCache {
     kDirect,        // LoadTextureData's own shared memory request failed.
   };
   bool LoadTextureDataForSite(Texture& texture, LoadFailureSite site);
-  // Logs a bounded receipt when texture_load_failure_log is enabled and, with
-  // texture_load_failure_retry, schedules binding reconsideration (both sampled
-  // once per frame). Called after the outdated bits have been restored.
+  // Logs a bounded receipt when texture_load_failure_log is enabled (sampled once
+  // per frame). Called after the outdated bits have been restored.
   void OnTextureLoadFailure(LoadFailureSite site, const Texture& texture, bool load_base,
                             bool load_mips);
 
@@ -677,21 +669,6 @@ class TextureCache {
   std::unordered_map<TextureKey, std::unique_ptr<Texture>, TextureKey::Hasher> textures_;
 
   uint64_t textures_total_host_memory_usage_ = 0;
-
-  struct TextureLoadDumpConfig {
-    std::string directory;
-    uint32_t address = 0;
-    uint32_t width = 0;
-    uint32_t height = 0;
-    uint32_t pitch = 0;
-    uint32_t tiled = 0;
-    uint32_t format = 0;
-    uint32_t endian = 0;
-    bool any_address = false;
-    bool exact = true;
-    bool enabled = false;
-  } texture_load_dump_config_;
-  bool texture_load_dump_attempted_ = false;
 
   Texture* texture_used_first_ = nullptr;
   Texture* texture_used_last_ = nullptr;

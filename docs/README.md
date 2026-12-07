@@ -45,8 +45,8 @@ requirements; the SDK is not a playable release.
 
 - [Runtime integration](runtime-integration.md) covers ReXApp lifetime,
   overlays, settings, session data, memory watches, and detached presentation.
-- [Frame-input diagnostics](frame-input.md) defines prepared draw, copy, and
-  swap contracts and their resource, lifetime, and completion limits.
+- [Frame-input diagnostics](frame-input.md) defines the CPU buffer versions
+  that the D3D12 frame-input observer supplies.
 - [Direct LAN System Link](LAN_SYSTEM_LINK.md) explains local identity, socket
   behavior, session state, and LAN-only constraints.
 - [System Link online server](SYSTEM_LINK_ONLINE_SERVER.md) explains private

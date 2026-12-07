@@ -8,11 +8,5 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-add_executable(rexruntime_cpu_consumer cpu_consumer.cpp)
-target_link_libraries(rexruntime_cpu_consumer PRIVATE rex::runtime)
-
 add_executable(rexruntime_plugin_abi_check plugin_abi_check.cpp)
 target_link_libraries(rexruntime_plugin_abi_check PRIVATE rex::runtime)
-
-enable_testing()
-add_test(NAME rexruntime_cpu_consumer COMMAND rexruntime_cpu_consumer)

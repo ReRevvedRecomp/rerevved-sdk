@@ -439,8 +439,8 @@ namespace {
 int DiscordInstance() {
   int instance = REXCVAR_GET(discord_instance_id);
   if (instance < 0) {
-    if (const char* env = std::getenv("DISCORD_INSTANCE_ID"); env && env[0] >= '0' &&
-                                                              env[0] <= '9' && !env[1])
+    if (const char* env = std::getenv("DISCORD_INSTANCE_ID");
+        env && env[0] >= '0' && env[0] <= '9' && !env[1])
       instance = env[0] - '0';
   }
   return instance;
@@ -988,40 +988,6 @@ void SetPresence(const Presence& p) {
   {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_presence = p;
-  }
-  g_dirty = true;
-}
-
-void SetDetails(const std::string& details) {
-  {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    g_presence.details_ = details;
-  }
-  g_dirty = true;
-}
-
-void SetState(const std::string& state) {
-  {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    g_presence.state_ = state;
-  }
-  g_dirty = true;
-}
-
-void SetLargeImage(const std::string& key, const std::string& text) {
-  {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    g_presence.large_image_key_ = key;
-    g_presence.large_image_text_ = text;
-  }
-  g_dirty = true;
-}
-
-void SetSmallImage(const std::string& key, const std::string& text) {
-  {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    g_presence.small_image_key_ = key;
-    g_presence.small_image_text_ = text;
   }
   g_dirty = true;
 }
