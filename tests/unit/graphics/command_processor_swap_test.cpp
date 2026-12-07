@@ -270,8 +270,7 @@ TEST_CASE("swap decoder reports a swap whose backend never reached the presenter
   system.SetSwapPresentationObserver(nullptr, nullptr);
 }
 
-TEST_CASE("swap decoder ignores padding without the aspect trailer signature",
-          "[graphics][swap]") {
+TEST_CASE("swap decoder ignores padding without the aspect trailer signature", "[graphics][swap]") {
   CpuGraphicsSystem system;
   PresentingCommandProcessor cp(&system);
 

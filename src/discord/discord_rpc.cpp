@@ -439,8 +439,8 @@ namespace {
 int DiscordInstance() {
   int instance = REXCVAR_GET(discord_instance_id);
   if (instance < 0) {
-    if (const char* env = std::getenv("DISCORD_INSTANCE_ID"); env && env[0] >= '0' &&
-                                                              env[0] <= '9' && !env[1])
+    if (const char* env = std::getenv("DISCORD_INSTANCE_ID");
+        env && env[0] >= '0' && env[0] <= '9' && !env[1])
       instance = env[0] - '0';
   }
   return instance;
