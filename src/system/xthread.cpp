@@ -315,6 +315,8 @@ bool XThread::AllocateStack(uint32_t size) {
 }
 
 void XThread::FreeStack() {
+  // The hang reporter reads stacks under this lock, so it must not see one freed.
+  auto global_lock = global_critical_region_.Acquire();
   if (stack_alloc_base_) {
     auto heap = memory()->LookupHeap(kStackAddressRangeBegin);
     heap->Release(stack_alloc_base_);

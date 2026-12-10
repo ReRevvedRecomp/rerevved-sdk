@@ -333,6 +333,10 @@ class XThread : public XObject {
   bool is_running() const { return running_; }
 
   uint32_t thread_id() const { return thread_id_; }
+  // Guest stack bounds, both zero once the stack is freed. Read them under the
+  // global critical region, which also guards the free.
+  uint32_t stack_limit() const { return stack_limit_; }  // Low address
+  uint32_t stack_base() const { return stack_base_; }    // High address
   uint32_t last_error();
   void set_last_error(uint32_t error_code);
   void set_name(const std::string_view name);

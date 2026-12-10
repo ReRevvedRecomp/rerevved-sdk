@@ -65,14 +65,6 @@ char g_context[2][kContextBytes];
 std::atomic<int> g_context_active{-1};
 std::mutex g_context_writer;
 
-std::string CrashContextLine() {
-  const int active = g_context_active.load(std::memory_order_acquire);
-  if (active < 0) {
-    return {};
-  }
-  return std::string("Crash context: ") + g_context[active];
-}
-
 // Writes straight to the published sinks, so the crash path never reads the
 // logger registry. Only helper and reporter threads call this.
 void EmitCrashLine(std::string_view text) {
@@ -363,6 +355,14 @@ void InstallCrashReport(const std::filesystem::path& log_path,
     std::signal(SIGABRT, OnAbortSignal);
 #endif
   });
+}
+
+std::string CrashContextLine() {
+  const int active = g_context_active.load(std::memory_order_acquire);
+  if (active < 0) {
+    return {};
+  }
+  return std::string("Crash context: ") + g_context[active];
 }
 
 void SetCrashContextText(std::string_view text) {

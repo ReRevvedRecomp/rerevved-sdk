@@ -142,6 +142,24 @@ that the crash report logs as `Crash context: <text>` before the failure line;
 it is safe from any thread and keeps the first 511 bytes. With
 `log_redact_user_folder` (default false, read at startup) the log file writes
 the user's home folder as `%USERPROFILE%`, or `~` outside Windows.
+`hang_report_seconds` (`Log`, default 15, hot reload, 0 = off) reports a freeze:
+after the guest has presented a frame through `VdSwap`, a background thread
+starts, logs `Hang reporter armed: threshold <s> s, watchdog thread <id>`, checks
+once a second, and when no frame has arrived for that long it logs, at
+warning level, `Hang: no guest frame for <s> s (frames=<count>)`, the
+`Crash context:` line, and one `Hang thread <id>: <chain>` line per guest thread
+(`Hang: thread list full; <n> guest threads skipped` past 256). A chain lists
+the saved `lr` and then the return addresses found by walking the PowerPC back
+chain, up to 32, as `0x82XXXXXX(sub_82YYYYYY+0xZZ)` against the nearest start in
+the title's generated function table, or the bare address when none is close.
+Chains assume the default codegen, which saves LR at `caller_sp - 8`;
+`non_volatile_as_local` elides those save helpers, so chains there may stop early
+or show unrelated addresses. A held global lock logs `Hang: thread list busy;
+guest call chains skipped` instead of waiting past two seconds. Resumed frames
+log `Hang cleared: guest frames resumed after <s> s (frames=<count>)`; setting
+the value to 0 after a report suppresses that line. The reporter never pauses or
+ends the process and writes no dump. It stops for good when the runtime shuts
+down, and a title that presents without `VdSwap` never arms it.
 `rex::LaunchFileExplorer` and `rex::LaunchWebBrowser` (`rex/system.h`) open the
 folder or URL in the desktop shell. A command cvar named exactly by a
 `SettingsLayout` tab source shows as a settings button that invokes it with no

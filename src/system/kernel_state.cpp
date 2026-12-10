@@ -1089,6 +1089,36 @@ void KernelState::OnThreadExit(XThread* thread) {
   (void)thread;
 }
 
+bool KernelState::VisitGuestThreads(std::chrono::milliseconds max_wait,
+                                    void (*visit)(void* context, const GuestThreadView& view),
+                                    void* context) {
+  // The hung guest thread may hold the lock, so poll instead of blocking.
+  const auto deadline = std::chrono::steady_clock::now() + max_wait;
+  auto lock = global_critical_region_.TryAcquire();
+  while (!lock.owns_lock()) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    lock = global_critical_region_.TryAcquire();
+  }
+
+  // Exit and Terminate free a stack under this lock and zero its bounds, so a
+  // nonzero range is mapped for the whole visit.
+  for (const auto& [id, thread] : threads_by_id_) {
+    auto* state = thread->thread_state();
+    const uint32_t stack_low = thread->stack_limit();
+    const uint32_t stack_high = thread->stack_base();
+    if (!thread->is_guest_thread() || !state || !stack_low || stack_high <= stack_low) {
+      continue;
+    }
+    const auto* ppc = state->context();
+    visit(context, {id, ppc->r1.u32, static_cast<uint32_t>(ppc->lr), stack_low,
+                    stack_high - stack_low, memory_->TranslateVirtual<const uint8_t*>(stack_low)});
+  }
+  return true;
+}
+
 object_ref<XThread> KernelState::GetThreadByID(uint32_t thread_id) {
   auto global_lock = global_critical_region_.Acquire();
   XThread* thread = nullptr;
