@@ -12,6 +12,7 @@
 #pragma once
 
 #include <filesystem>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -27,6 +28,9 @@ void InstallCrashReport(const std::filesystem::path& log_path,
 
 // Publishes the text logged as "Crash context: ..." before a crash line.
 void SetCrashContextText(std::string_view text);
+
+// Returns the "Crash context: ..." line, or empty when no context is set.
+std::string CrashContextLine();
 
 // Drops the published dump path and sinks, so shutdown can close the log file.
 void ClearCrashReportTargets();

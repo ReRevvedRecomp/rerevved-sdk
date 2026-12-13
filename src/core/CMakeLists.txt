@@ -13,6 +13,7 @@ add_library(rexcore OBJECT
     exception_handler.cpp
     filesystem.cpp
     filesystem_wildcard.cpp
+    hang_report.cpp
     hash.cpp
     logging.cpp
     memory.cpp

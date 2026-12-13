@@ -33,6 +33,7 @@
 #include <rex/system/xtypes.h>
 #include <rex/ui/flags.h>
 
+#include "../../core/hang_report.h"
 #include "video_routing.h"
 
 namespace {
@@ -436,6 +437,8 @@ void VdSwap_entry(mapped_void buffer_ptr,      // ptr into primary ringbuffer
   assert(texture_format_ptr);
   assert(width);
   assert(height);
+
+  rex::detail::NoteGuestFrame();
 
   VdSwapInputs inputs{};
   inputs.reservation_host = buffer_ptr.host_address();

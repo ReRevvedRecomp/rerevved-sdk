@@ -11,6 +11,7 @@
  */
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <filesystem>
 #include <functional>
@@ -281,6 +282,22 @@ class KernelState {
   void OnThreadExecute(XThread* thread);
   void OnThreadExit(XThread* thread);
   object_ref<XThread> GetThreadByID(uint32_t thread_id);
+
+  // r1 and lr are the thread's last saved PPCContext values, so they can lag a
+  // running thread. stack_bytes are big-endian guest bytes from stack_low.
+  struct GuestThreadView {
+    uint32_t thread_id;
+    uint32_t r1;
+    uint32_t lr;
+    uint32_t stack_low;
+    uint32_t stack_size;
+    const uint8_t* stack_bytes;
+  };
+  // Runs visit under the global critical region; returns false if the lock stays
+  // busy past max_wait. visit must not block, log or allocate, and the view is
+  // valid only during the call.
+  bool VisitGuestThreads(std::chrono::milliseconds max_wait,
+                         void (*visit)(void* context, const GuestThreadView& view), void* context);
 
   FiberInfo* LookupFiber(uint32_t guest_addr);
   void RegisterFiber(uint32_t guest_addr, const FiberInfo& info);

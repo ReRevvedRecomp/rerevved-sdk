@@ -32,6 +32,7 @@
 #include <rex/system/xthread.h>
 #include <rex/thread.h>
 
+#include "../core/hang_report.h"
 #include "../kernel/xboxkrnl/video_routing.h"
 
 REXCVAR_DEFINE_STRING(game_data_root, "", "Runtime", "Override game data path");
@@ -287,6 +288,7 @@ X_STATUS Runtime::Setup(const rex::PPCImageInfo& image_info, RuntimeConfig confi
         ++count;
       }
     }
+    rex::detail::SetHangFunctionMappings(image_info.func_mappings);
     REXSYS_DEBUG("Registered {} recompiled functions ({} duplicates, {} rejected)", count,
                  duplicates, rejected);
     if (rejected > 0) {
@@ -316,6 +318,7 @@ void Runtime::Shutdown() {
   }
 
   if (instance_ == this) {
+    rex::detail::StopHangReport();
     instance_ = nullptr;
   }
 
