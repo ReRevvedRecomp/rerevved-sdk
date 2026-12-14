@@ -28,6 +28,7 @@ add_executable(unit_tests
     graphics/texture_layout_test.cpp
     test_memory.cpp
     memory/heap_allocation_test.cpp
+    memory/heap_range_access_test.cpp
     memory/physical_write_watch_test.cpp
     kernel/object_table_test.cpp
     kernel/video_delegate_test.cpp
@@ -56,6 +57,7 @@ add_executable(unit_tests
     core/chrono_test.cpp
     core/hang_report_test.cpp
     core/close_watchdog_test.cpp
+    core/guest_interrupts_test.cpp
     ppc/import_function_test.cpp
     ppc/stack_test.cpp
     system/guest_path_test.cpp
