@@ -55,6 +55,7 @@ add_executable(unit_tests
     core/system_test.cpp
     core/chrono_test.cpp
     core/hang_report_test.cpp
+    core/close_watchdog_test.cpp
     ppc/import_function_test.cpp
     ppc/stack_test.cpp
     system/guest_path_test.cpp
@@ -66,6 +67,7 @@ add_executable(unit_tests
     system/mod_script_catalog_test.cpp
     system/asset_overlay_test.cpp
     system/mod_loadout_test.cpp
+    system/guest_stop_test.cpp
     kernel/xam/host_session_data_test.cpp
     kernel/xam/lan_system_link_test.cpp
     kernel/xam/live_sessions_test.cpp
@@ -210,19 +212,33 @@ target_include_directories(unit_tests PRIVATE
     $<TARGET_PROPERTY:imgui,INTERFACE_INCLUDE_DIRECTORIES>
 )
 
+# Real XThread guest threads on a real KernelState. Runtime owns the single
+# process-wide guest Memory, and a stop is irreversible, so this runs apart from
+# unit_tests and each case gets its own process.
+add_executable(guest_stop_runtime_tests
+    system/guest_stop_runtime_test.cpp
+)
+target_include_directories(guest_stop_runtime_tests PRIVATE
+    ${PROJECT_SOURCE_DIR}/include
+)
+target_link_libraries(guest_stop_runtime_tests PRIVATE
+    rexruntime
+    Catch2::Catch2WithMain
+)
+
 # Strip Tracy/profiling instrumentation from test targets
-foreach(target unit_tests mod_plugin_tests rexapp_compile_test)
+foreach(target unit_tests mod_plugin_tests guest_stop_runtime_tests rexapp_compile_test)
     target_compile_options(${target} PRIVATE
         -UTRACY_ENABLE -UREXGLUE_ENABLE_PROFILING
         -UREXGLUE_ENABLE_PERF_COUNTERS -UREXGLUE_PROFILE_GUEST_FUNCTIONS
     )
 endforeach()
 
-set_target_properties(unit_tests mod_plugin_tests PROPERTIES
+set_target_properties(unit_tests mod_plugin_tests guest_stop_runtime_tests PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexruntime>
 )
 if(UNIX AND NOT APPLE)
-    set_target_properties(unit_tests mod_plugin_tests PROPERTIES
+    set_target_properties(unit_tests mod_plugin_tests guest_stop_runtime_tests PROPERTIES
         INSTALL_RPATH "$ORIGIN"
         BUILD_WITH_INSTALL_RPATH ON
     )
@@ -231,7 +247,7 @@ endif()
 # The full suite includes host-specific cases. Unix artifact builds exercise
 # the portable mod loader executable.
 if(NOT REX_PLATFORM MATCHES "^win-")
-    set_target_properties(unit_tests PROPERTIES EXCLUDE_FROM_ALL TRUE)
+    set_target_properties(unit_tests guest_stop_runtime_tests PROPERTIES EXCLUDE_FROM_ALL TRUE)
 endif()
 
 # Discover tests
@@ -267,6 +283,15 @@ catch_discover_tests(unit_tests
         TIMEOUT 60
         ENVIRONMENT "SDL_AUDIO_DRIVER=rexglue-test-missing"
 )
+# Built only where unit_tests is, so there is nothing to discover elsewhere.
+if(REX_PLATFORM MATCHES "^win-")
+    catch_discover_tests(guest_stop_runtime_tests
+        TEST_PREFIX "guest_stop_runtime."
+        PROPERTIES
+            LABELS "guest_stop_runtime"
+            TIMEOUT 120
+    )
+endif()
 catch_discover_tests(mod_plugin_tests
     TEST_PREFIX "mod_plugin."
     PROPERTIES

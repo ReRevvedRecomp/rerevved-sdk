@@ -28,6 +28,7 @@
 #include <rex/filesystem/vfs.h>
 #include <rex/logging.h>
 #include <rex/system/achievement_manager.h>
+#include <rex/system/guest_stop.h>
 #include <rex/system/thread_state.h>
 #include <rex/thread/fiber.h>
 #include <rex/system/util/native_list.h>
@@ -277,6 +278,12 @@ class KernelState {
   void TerminateTitle();
   bool is_terminating_title() const { return terminating_title_.load(std::memory_order_acquire); }
 
+  // Irreversible; parked threads are never released. Host threads only: returns kUnknown from a
+  // guest thread. Never takes the global critical region, so it cannot wait on a lock a guest
+  // thread holds.
+  GuestStopResult ParkGuestThreadsUntil(std::chrono::steady_clock::time_point deadline);
+  GuestStopRegistry& guest_stop() { return guest_stop_; }
+
   void RegisterThread(XThread* thread);
   void UnregisterThread(XThread* thread);
   void OnThreadExecute(XThread* thread);
@@ -374,6 +381,9 @@ class KernelState {
   std::unique_ptr<xam::AppManager> app_manager_;
   std::unique_ptr<xam::ContentManager> content_manager_;
   std::unique_ptr<xam::UserProfile> user_profile_;
+
+  // Declared before the object table so every XThread entry outlives its threads.
+  GuestStopRegistry guest_stop_;
 
   rex::thread::global_critical_region global_critical_region_;
 

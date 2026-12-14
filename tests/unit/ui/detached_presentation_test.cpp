@@ -9,17 +9,28 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <functional>
+#include <future>
+#include <latch>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include <rex/input/input_system.h>
 #include <rex/rex_app.h>
 #include <rex/system/interfaces/graphics.h>
+#include <rex/system/mod_plugin.h>
 #include <rex/ui/keybinds.h>
+
+#include "core/close_watchdog_internal.h"
 
 namespace rex {
 
@@ -66,6 +77,33 @@ struct ReXAppTestAccess {
   static void ShutdownOverlays(ReXApp& app, input::InputSystem* input) {
     app.ShutdownOverlays(input);
   }
+
+  static bool InstallBoundedClose(ReXApp& app, const BoundedCloseOptions& options,
+                                  std::unique_ptr<CloseWatchdog> watchdog) {
+    return app.InstallBoundedClose(options, std::move(watchdog));
+  }
+
+  static void SetHardExit(ReXApp& app, std::function<void(std::uint32_t)> hard_exit) {
+    app.bounded_hard_exit_for_testing_ = std::move(hard_exit);
+  }
+
+  static void AddPlugin(ReXApp& app, std::unique_ptr<system::IModPlugin> plugin) {
+    app.mod_plugins_.push_back(std::move(plugin));
+  }
+
+  static void PublishDeadlineOnly(ReXApp& app, std::chrono::steady_clock::time_point deadline) {
+    app.close_deadline_ticks_.store(deadline.time_since_epoch().count());
+  }
+
+  static CloseWatchdog* Watchdog(ReXApp& app) { return app.close_watchdog_.get(); }
+
+  static bool OnInitialize(ReXApp& app) { return app.OnInitialize(); }
+
+  static std::uint32_t BoundedExitCode(const ReXApp& app) { return app.bounded_exit_code_.load(); }
+
+  static std::string DescribeGuestStop(const system::GuestStopResult& result) {
+    return ReXApp::DescribeGuestStop(result);
+  }
 };
 
 }  // namespace rex
@@ -103,6 +141,7 @@ class TestApp final : public rex::ReXApp {
 
   using ReXApp::BuiltinOverlay;
   using ReXApp::CloseBuiltinOverlay;
+  using ReXApp::EnableBoundedClose;
   using ReXApp::imgui_drawer;
   using ReXApp::immediate_drawer;
   using ReXApp::IsOverlayInputCaptured;
@@ -116,15 +155,58 @@ class TestApp final : public rex::ReXApp {
   int shutdown_count = 0;
   int before_hard_exit_count = 0;
 
+  // Close-order recording. The legacy tests rely on the final hook throwing to stop
+  // before the process exit; bounded-close tests turn that off and inject the exit.
+  bool throw_in_final_hook = true;
+  bool throw_in_before_stop = false;
+  bool throw_in_after_stop = false;
+  std::vector<std::string> events;
+  std::optional<std::chrono::steady_clock::time_point> before_stop_deadline;
+  std::optional<std::chrono::steady_clock::time_point> after_stop_deadline;
+  std::optional<rex::system::GuestStopResult> after_stop_result;
+  bool armed_at_before_stop = false;
+  bool reenter_close_in_before_stop = false;
+  bool setup_environment_result = true;
+
  protected:
   bool OnWindowCloseRequested() override { return accept_close; }
+  bool SetupEnvironment() override { return setup_environment_result; }
+  bool SetupPresentation() override { return true; }
+  std::optional<rex::PathConfig> OnFinalizePaths(const rex::PathConfig&,
+                                                 std::function<void(rex::PathConfig)>) override {
+    return std::nullopt;
+  }
   void OnShutdown() override { ++shutdown_count; }
   std::unique_ptr<rex::ui::ImGuiDialog> CreateAchievementsOverlay() override;
+  void OnBeforeGuestStop(std::chrono::steady_clock::time_point deadline) override {
+    events.push_back("before_stop");
+    before_stop_deadline = deadline;
+    armed_at_before_stop = close_deadline().has_value();
+    if (reenter_close_in_before_stop) {
+      rex::ui::UIEvent nested;
+      static_cast<rex::ui::WindowListener&>(*this).OnClosing(nested);
+    }
+    if (throw_in_before_stop) {
+      throw std::runtime_error("before stop");
+    }
+  }
+  void OnAfterGuestStop(const rex::system::GuestStopResult& result,
+                        std::chrono::steady_clock::time_point deadline) override {
+    events.push_back("after_stop");
+    after_stop_result = result;
+    after_stop_deadline = deadline;
+    if (throw_in_after_stop) {
+      throw std::runtime_error("after stop");
+    }
+  }
   void OnBeforeHardExit() override {
     ++before_hard_exit_count;
+    events.push_back("final_hook");
     // Intercept the runtime path before process termination, including if a
     // regression accidentally routes the no-runtime fixture through it.
-    throw std::runtime_error("runtime hard exit reached");
+    if (throw_in_final_hook) {
+      throw std::runtime_error("runtime hard exit reached");
+    }
   }
 };
 
@@ -540,4 +622,442 @@ TEST_CASE("Application bind defaults replace registered defaults", "[ui][keybind
 
   rex::ui::UnregisterBind("bind_app_default_test");
   rex::cvar::UnregisterFlag("bind_app_default_test");
+}
+
+namespace {
+
+// Fake watchdog: injected clock and a recording terminate, so no test can end the process.
+struct WatchdogFixture {
+  std::mutex mutex;
+  std::condition_variable cv;
+  int calls = 0;
+  std::uint32_t code = 0;
+  std::int64_t fake_ticks = 0;
+
+  std::unique_ptr<rex::CloseWatchdog> Make(std::shared_ptr<WatchdogFixture> self,
+                                           std::uint32_t exit_code) {
+    rex::CloseWatchdogTestOptions options;
+    options.terminate = [self](std::uint32_t c) {
+      std::lock_guard<std::mutex> lock(self->mutex);
+      ++self->calls;
+      self->code = c;
+      self->cv.notify_all();
+    };
+    options.clock = [self] {
+      std::lock_guard<std::mutex> lock(self->mutex);
+      return std::chrono::steady_clock::time_point(std::chrono::nanoseconds(self->fake_ticks));
+    };
+    options.slice = std::chrono::milliseconds(1);
+    return rex::CloseWatchdogInternal::Create(exit_code, options);
+  }
+
+  void SetNow(std::chrono::steady_clock::time_point t) {
+    std::lock_guard<std::mutex> lock(mutex);
+    fake_ticks = t.time_since_epoch().count();
+  }
+
+  int Calls() {
+    std::lock_guard<std::mutex> lock(mutex);
+    return calls;
+  }
+
+  bool WaitForCall() {
+    std::unique_lock<std::mutex> lock(mutex);
+    return cv.wait_for(lock, std::chrono::seconds(30), [&] { return calls > 0; });
+  }
+};
+
+class RecordingPlugin final : public rex::system::IModPlugin {
+ public:
+  explicit RecordingPlugin(std::vector<std::string>* events, bool throws = false)
+      : events_(events), throws_(throws) {}
+  void OnShutdown() override {
+    events_->push_back("plugin_shutdown");
+    if (throws_) {
+      throw std::runtime_error("plugin shutdown");
+    }
+  }
+
+ private:
+  std::vector<std::string>* events_;
+  bool throws_;
+};
+
+const rex::BoundedCloseOptions kBoundedOptions{std::chrono::milliseconds(10000),
+                                               std::chrono::milliseconds(3000), 9};
+
+// Destroys on a helper thread so a hang fails after a bounded wait instead of blocking the suite;
+// on timeout the object is intentionally leaked with the stuck thread.
+template <typename T>
+bool DestroyWithin(std::unique_ptr<T> object) {
+  auto done = std::make_shared<std::promise<void>>();
+  auto finished = done->get_future();
+  std::shared_ptr<T> owned(std::move(object));
+  std::thread destroyer([owned = std::move(owned), done]() mutable {
+    owned.reset();
+    done->set_value();
+  });
+  if (finished.wait_for(std::chrono::seconds(30)) != std::future_status::ready) {
+    destroyer.detach();
+    return false;
+  }
+  destroyer.join();
+  return true;
+}
+
+struct BoundedApp {
+  TestContext context;
+  TestApp app{context};
+  std::shared_ptr<WatchdogFixture> watchdog_state = std::make_shared<WatchdogFixture>();
+  std::vector<std::uint32_t> exit_codes;
+
+  BoundedApp() {
+    watchdog_state->SetNow(std::chrono::steady_clock::time_point{});
+    REQUIRE(
+        Access::InstallBoundedClose(app, kBoundedOptions, watchdog_state->Make(watchdog_state, 9)));
+    Access::SetHardExit(app, [this](std::uint32_t code) { exit_codes.push_back(code); });
+    app.throw_in_final_hook = false;
+  }
+
+  ~BoundedApp() {
+    if (app.close_deadline() && watchdog_state->Calls() == 0) {
+      watchdog_state->SetNow(std::chrono::steady_clock::time_point::max());
+      watchdog_state->WaitForCall();
+    }
+  }
+};
+
+}  // namespace
+
+TEST_CASE("Close without bounded close keeps the legacy order", "[ui][close]") {
+  TestContext context;
+  TestApp app(context);
+  Access::SetRuntime(app);
+  Access::AddPlugin(app, std::make_unique<RecordingPlugin>(&app.events));
+  bool exit_called = false;
+  Access::SetHardExit(app, [&](std::uint32_t) { exit_called = true; });
+  rex::ui::UIEvent event;
+
+  CHECK_FALSE(app.ArmCloseDeadline());
+  CHECK_FALSE(app.close_deadline().has_value());
+  CHECK_THROWS_AS(static_cast<rex::ui::WindowListener&>(app).OnClosing(event), std::runtime_error);
+  CHECK(app.events == std::vector<std::string>{"plugin_shutdown", "final_hook"});
+  CHECK_FALSE(exit_called);
+  CHECK_FALSE(app.close_deadline().has_value());
+}
+
+TEST_CASE("Bounded close runs the callbacks in order under one deadline", "[ui][close]") {
+  BoundedApp fx;
+  auto& app = fx.app;
+  Access::SetRuntime(app);
+  Access::AddPlugin(app, std::make_unique<RecordingPlugin>(&app.events));
+  rex::ui::UIEvent event;
+
+  REQUIRE_NOTHROW(static_cast<rex::ui::WindowListener&>(app).OnClosing(event));
+  CHECK(app.events ==
+        std::vector<std::string>{"before_stop", "after_stop", "plugin_shutdown", "final_hook"});
+  CHECK(app.armed_at_before_stop);
+  REQUIRE(app.close_deadline().has_value());
+  CHECK(app.before_stop_deadline == app.close_deadline());
+  CHECK(app.after_stop_deadline == app.close_deadline());
+  REQUIRE(app.after_stop_result.has_value());
+  CHECK(app.after_stop_result->status == rex::system::GuestStopStatus::kStopped);
+  CHECK(app.after_stop_result->parked_count == 0);
+  CHECK(app.after_stop_result->unstarted_count == 0);
+  CHECK(app.after_stop_result->stragglers.empty());
+  CHECK(fx.exit_codes == std::vector<std::uint32_t>{0});
+  CHECK_FALSE(fx.context.HasQuitFromUIThread());
+}
+
+TEST_CASE("Bounded close ignores callback exceptions and still exits", "[ui][close]") {
+  BoundedApp fx;
+  auto& app = fx.app;
+  Access::SetRuntime(app);
+  Access::AddPlugin(app, std::make_unique<RecordingPlugin>(&app.events, true));
+  app.throw_in_before_stop = true;
+  app.throw_in_after_stop = true;
+  app.throw_in_final_hook = true;
+  rex::ui::UIEvent event;
+
+  REQUIRE_NOTHROW(static_cast<rex::ui::WindowListener&>(app).OnClosing(event));
+  CHECK(app.events ==
+        std::vector<std::string>{"before_stop", "after_stop", "plugin_shutdown", "final_hook"});
+  CHECK(fx.exit_codes == std::vector<std::uint32_t>{0});
+  CHECK(app.close_deadline().has_value());
+}
+
+TEST_CASE("Bounded close of a presenter-backed title without a runtime still stops",
+          "[ui][close]") {
+  BoundedApp fx;
+  auto& app = fx.app;
+  Access::SetGraphics(app, std::make_unique<TestGraphics>());
+  rex::ui::UIEvent event;
+
+  REQUIRE_NOTHROW(static_cast<rex::ui::WindowListener&>(app).OnClosing(event));
+  CHECK(app.events == std::vector<std::string>{"before_stop", "after_stop", "final_hook"});
+  CHECK(fx.exit_codes == std::vector<std::uint32_t>{0});
+}
+
+TEST_CASE("Bounded close keeps the detached no-runtime normal unwind", "[ui][close]") {
+  BoundedApp fx;
+  auto& app = fx.app;
+  Access::AddPlugin(app, std::make_unique<RecordingPlugin>(&app.events));
+  rex::ui::UIEvent event;
+
+  REQUIRE_NOTHROW(static_cast<rex::ui::WindowListener&>(app).OnClosing(event));
+  CHECK(app.events == std::vector<std::string>{"plugin_shutdown"});
+  CHECK(fx.context.quit_count == 1);
+  CHECK(fx.exit_codes.empty());
+  CHECK(app.close_deadline().has_value());
+}
+
+TEST_CASE("ArmCloseDeadline is one-shot and never moves the deadline", "[ui][close]") {
+  BoundedApp fx;
+  auto& app = fx.app;
+  CHECK_FALSE(app.close_deadline().has_value());
+
+  const auto before = std::chrono::steady_clock::now();
+  REQUIRE(app.ArmCloseDeadline());
+  const auto after = std::chrono::steady_clock::now();
+  const auto first = app.close_deadline();
+  REQUIRE(first.has_value());
+  CHECK(*first >= before + kBoundedOptions.total_timeout);
+  CHECK(*first <= after + kBoundedOptions.total_timeout);
+
+  CHECK(app.ArmCloseDeadline());
+  CHECK(app.close_deadline() == first);
+
+  Access::SetRuntime(app);
+  rex::ui::UIEvent event;
+  static_cast<rex::ui::WindowListener&>(app).OnClosing(event);
+  CHECK(app.close_deadline() == first);
+  CHECK(app.before_stop_deadline == first);
+}
+
+TEST_CASE("Concurrent ArmCloseDeadline calls agree on one deadline", "[ui][close]") {
+  // Callers hold the fixture, so a timeout cannot destroy what a late caller still touches.
+  auto fixture = std::make_shared<BoundedApp>();
+  auto& app = fixture->app;
+  constexpr int kThreads = 8;
+  struct Shared {
+    std::mutex mutex;
+    std::condition_variable cv;
+    int done = 0;
+    int armed = 0;
+    std::vector<std::optional<std::chrono::steady_clock::time_point>> seen =
+        std::vector<std::optional<std::chrono::steady_clock::time_point>>(kThreads);
+  };
+  auto shared = std::make_shared<Shared>();
+  auto ready = std::make_shared<std::latch>(kThreads);
+  std::vector<std::thread> threads;
+  for (int i = 0; i < kThreads; ++i) {
+    threads.emplace_back([fixture, shared, ready, i] {
+      auto& app = fixture->app;
+      ready->arrive_and_wait();
+      const bool ok = app.ArmCloseDeadline();
+      const auto deadline = app.close_deadline();
+      std::lock_guard<std::mutex> lock(shared->mutex);
+      shared->armed += ok ? 1 : 0;
+      shared->seen[i] = deadline;
+      ++shared->done;
+      shared->cv.notify_all();
+    });
+  }
+  bool finished;
+  {
+    std::unique_lock<std::mutex> lock(shared->mutex);
+    finished = shared->cv.wait_for(lock, std::chrono::seconds(30),
+                                   [&] { return shared->done == kThreads; });
+  }
+  if (!finished) {
+    for (auto& t : threads) {
+      t.detach();
+    }
+    FAIL("ArmCloseDeadline callers did not finish");
+  }
+  for (auto& t : threads) {
+    t.join();
+  }
+  CHECK(shared->armed == kThreads);
+  for (const auto& deadline : shared->seen) {
+    REQUIRE(deadline.has_value());
+    CHECK(deadline == app.close_deadline());
+  }
+  CHECK(Access::Watchdog(app)->armed());
+}
+
+TEST_CASE("A later ArmCloseDeadline arms the watchdog when the publisher has not", "[ui][close]") {
+  BoundedApp fx;
+  auto& app = fx.app;
+  const auto published = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  Access::PublishDeadlineOnly(app, published);
+  REQUIRE(app.close_deadline() == published);
+  CHECK_FALSE(Access::Watchdog(app)->armed());
+
+  REQUIRE(app.ArmCloseDeadline());
+  CHECK(Access::Watchdog(app)->armed());
+  CHECK(app.close_deadline() == published);
+  fx.watchdog_state->SetNow(published - std::chrono::nanoseconds(1));
+  CHECK(fx.watchdog_state->Calls() == 0);
+  fx.watchdog_state->SetNow(published);
+  REQUIRE(fx.watchdog_state->WaitForCall());
+}
+
+TEST_CASE("Bounded close runs once however it is entered", "[ui][close]") {
+  BoundedApp fx;
+  auto& app = fx.app;
+  Access::SetRuntime(app);
+  Access::AddPlugin(app, std::make_unique<RecordingPlugin>(&app.events));
+  app.reenter_close_in_before_stop = true;
+  rex::ui::UIEvent event;
+  auto& listener = static_cast<rex::ui::WindowListener&>(app);
+
+  REQUIRE_NOTHROW(listener.OnClosing(event));
+  CHECK(app.events ==
+        std::vector<std::string>{"before_stop", "after_stop", "plugin_shutdown", "final_hook"});
+  CHECK(fx.exit_codes == std::vector<std::uint32_t>{0});
+
+  listener.OnClosing(event);
+  CHECK(app.events.size() == 4);
+  CHECK(fx.exit_codes.size() == 1);
+}
+
+TEST_CASE("OnDestroy with a live runtime runs the bounded sequence", "[ui][close]") {
+  BoundedApp fx;
+  auto& app = fx.app;
+  Access::SetRuntime(app);
+  Access::AddPlugin(app, std::make_unique<RecordingPlugin>(&app.events));
+
+  app.InvokeOnDestroy();
+  CHECK(app.events ==
+        std::vector<std::string>{"before_stop", "after_stop", "plugin_shutdown", "final_hook"});
+  CHECK(fx.exit_codes == std::vector<std::uint32_t>{0});
+  CHECK(app.shutdown_count == 0);
+}
+
+TEST_CASE("OnDestroy after a finished bounded close tears down normally", "[ui][close]") {
+  BoundedApp fx;
+  auto& app = fx.app;
+  rex::ui::UIEvent event;
+  static_cast<rex::ui::WindowListener&>(app).OnClosing(event);
+  app.InvokeOnDestroy();
+  CHECK(app.shutdown_count == 1);
+  CHECK(app.events.empty());
+  CHECK(fx.exit_codes.empty());
+}
+
+TEST_CASE("A throwing plugin does not skip the other plugins", "[ui][close]") {
+  BoundedApp fx;
+  auto& app = fx.app;
+  Access::SetRuntime(app);
+  Access::AddPlugin(app, std::make_unique<RecordingPlugin>(&app.events, true));
+  Access::AddPlugin(app, std::make_unique<RecordingPlugin>(&app.events));
+  rex::ui::UIEvent event;
+
+  REQUIRE_NOTHROW(static_cast<rex::ui::WindowListener&>(app).OnClosing(event));
+  CHECK(app.events == std::vector<std::string>{"before_stop", "after_stop", "plugin_shutdown",
+                                               "plugin_shutdown", "final_hook"});
+  CHECK(fx.exit_codes == std::vector<std::uint32_t>{0});
+}
+
+TEST_CASE("The final close line states the real stop status", "[ui][close]") {
+  rex::system::GuestStopResult result;
+  result.status = rex::system::GuestStopStatus::kIncomplete;
+  result.parked_count = 3;
+  result.exited_count = 2;
+  result.unstarted_count = 1;
+  result.stragglers.resize(4);
+  const std::string text = Access::DescribeGuestStop(result);
+  CHECK(text.find("incomplete") != std::string::npos);
+  CHECK(text.find("parked=3 exited=2 unstarted=1 stragglers=4") != std::string::npos);
+  CHECK(text.find("stopped") == std::string::npos);
+
+  result.status = rex::system::GuestStopStatus::kUnknown;
+  CHECK(Access::DescribeGuestStop(result).find("unknown") != std::string::npos);
+  result.status = rex::system::GuestStopStatus::kStopped;
+  CHECK(Access::DescribeGuestStop(result).find("Guest stop stopped") != std::string::npos);
+}
+
+TEST_CASE("The armed deadline drives the watchdog", "[ui][close]") {
+  BoundedApp fx;
+  CHECK(fx.watchdog_state->Calls() == 0);
+  REQUIRE(fx.app.ArmCloseDeadline());
+  const auto deadline = *fx.app.close_deadline();
+  fx.watchdog_state->SetNow(deadline - std::chrono::nanoseconds(1));
+  CHECK(fx.watchdog_state->Calls() == 0);
+  fx.watchdog_state->SetNow(deadline);
+  REQUIRE(fx.watchdog_state->WaitForCall());
+  CHECK(fx.watchdog_state->code == 9);
+}
+
+TEST_CASE("EnableBoundedClose rejects invalid options and double enable", "[ui][close]") {
+  using std::chrono::hours;
+  using std::chrono::milliseconds;
+  struct Holder {
+    TestContext context;
+    TestApp app{context};
+  };
+  auto holder = std::make_unique<Holder>();
+  auto& app = holder->app;
+  CHECK_FALSE(app.EnableBoundedClose({milliseconds(0), milliseconds(100), 1}));
+  CHECK_FALSE(app.EnableBoundedClose({milliseconds(-5), milliseconds(100), 1}));
+  CHECK_FALSE(app.EnableBoundedClose({milliseconds(1000), milliseconds(0), 1}));
+  CHECK_FALSE(app.EnableBoundedClose({milliseconds(1000), milliseconds(-1), 1}));
+  CHECK_FALSE(app.EnableBoundedClose({hours(25), milliseconds(100), 1}));
+  CHECK_FALSE(app.EnableBoundedClose({milliseconds(1000), hours(25), 1}));
+  CHECK_FALSE(app.ArmCloseDeadline());
+  CHECK_FALSE(app.close_deadline().has_value());
+
+  REQUIRE(app.EnableBoundedClose({milliseconds(1000), milliseconds(500), 1}));
+  CHECK_FALSE(app.EnableBoundedClose({milliseconds(2000), milliseconds(500), 1}));
+  CHECK_FALSE(Access::InstallBoundedClose(app, kBoundedOptions, nullptr));
+  CHECK(DestroyWithin(std::move(holder)));
+}
+
+TEST_CASE("A no-runtime close does not suppress the stop steps for a later runtime",
+          "[ui][close]") {
+  BoundedApp fx;
+  auto& app = fx.app;
+  Access::AddPlugin(app, std::make_unique<RecordingPlugin>(&app.events));
+  rex::ui::UIEvent event;
+  auto& listener = static_cast<rex::ui::WindowListener&>(app);
+
+  listener.OnClosing(event);
+  CHECK(app.events == std::vector<std::string>{"plugin_shutdown"});
+  CHECK(fx.exit_codes.empty());
+
+  Access::SetRuntime(app);
+  app.InvokeOnDestroy();
+  CHECK(app.events ==
+        std::vector<std::string>{"plugin_shutdown", "before_stop", "after_stop", "final_hook"});
+  CHECK(fx.exit_codes == std::vector<std::uint32_t>{0});
+}
+
+TEST_CASE("A start that succeeds leaves the close unarmed with exit code 0", "[ui][close]") {
+  BoundedApp fx;
+  auto& app = fx.app;
+  app.setup_environment_result = true;
+
+  REQUIRE(Access::OnInitialize(app));
+  CHECK_FALSE(app.close_deadline().has_value());
+  CHECK(Access::BoundedExitCode(app) == 0);
+
+  Access::SetRuntime(app);
+  rex::ui::UIEvent event;
+  static_cast<rex::ui::WindowListener&>(app).OnClosing(event);
+  CHECK(fx.exit_codes == std::vector<std::uint32_t>{0});
+}
+
+TEST_CASE("A start failure that ends in quit arms and exits with failure", "[ui][close]") {
+  BoundedApp fx;
+  auto& app = fx.app;
+  app.setup_environment_result = false;
+
+  CHECK_FALSE(Access::OnInitialize(app));
+  CHECK(app.close_deadline().has_value());
+  CHECK(Access::BoundedExitCode(app) == static_cast<std::uint32_t>(EXIT_FAILURE));
+
+  Access::SetRuntime(app);
+  app.InvokeOnDestroy();
+  CHECK(fx.exit_codes == std::vector<std::uint32_t>{static_cast<std::uint32_t>(EXIT_FAILURE)});
 }

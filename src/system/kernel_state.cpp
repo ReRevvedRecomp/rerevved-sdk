@@ -1051,6 +1051,10 @@ void KernelState::TerminateTitle() {
   }
 }
 
+GuestStopResult KernelState::ParkGuestThreadsUntil(std::chrono::steady_clock::time_point deadline) {
+  return guest_stop_.RequestStopAndWait(deadline);
+}
+
 void KernelState::RegisterThread(XThread* thread) {
   auto global_lock = global_critical_region_.Acquire();
   threads_by_id_[thread->thread_id()] = thread;

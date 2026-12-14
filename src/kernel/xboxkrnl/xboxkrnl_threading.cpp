@@ -239,6 +239,9 @@ u32 NtSuspendThread_entry(u32 handle, mapped_u32 suspend_count_ptr) {
 #else
     result = thread->Suspend(&suspend_count);
 #endif
+    if (thread.get() == XThread::GetCurrentThread()) {
+      XThread::ParkIfStopping();
+    }
   } else {
     REXKRNL_WARN("[NtSuspendThread] handle={:08X} NOT FOUND", uint32_t(handle));
     result = X_STATUS_INVALID_HANDLE;
@@ -1425,6 +1428,9 @@ u32 KeSuspendThread_entry(mapped_void kthread_ptr) {
     old_suspend_count = thread->suspend_count();
     uint32_t discarded = 0;
     thread->Suspend(&discarded);
+    if (thread.get() == XThread::GetCurrentThread()) {
+      XThread::ParkIfStopping();
+    }
   }
 
   return old_suspend_count;

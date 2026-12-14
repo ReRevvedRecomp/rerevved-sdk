@@ -17,6 +17,7 @@
 
 #include <rex/platform.h>
 #include <rex/thread/fiber.h>
+#include <rex/system/guest_stop.h>
 #include <rex/system/thread_state.h>
 #include <rex/system/util/native_list.h>
 #include <rex/system/xmutant.h>
@@ -321,6 +322,15 @@ class XThread : public XObject {
   // via Exit(0) and DOES NOT RETURN. Called from the kernel wait primitives.
   static void CheckTitleTermination();
 
+  static void ParkIfStopping();
+
+  // Parks now, requested or not; false on a non-guest thread or while a GuestStopDeferral is held.
+  static bool ParkForStop();
+
+  // True exactly when ParkForStop on this thread right now would park. The
+  // caller must not enter a GuestStopDeferral between a true result and the park.
+  static bool CanParkForStop();
+
   static uint32_t GetLastError();
   static void SetLastError(uint32_t error_code);
 
@@ -429,6 +439,8 @@ class XThread : public XObject {
   std::string thread_name_;
   std::unique_ptr<runtime::ThreadState> thread_state_;
 
+  std::shared_ptr<GuestStopEntry> stop_entry_;
+
   int32_t priority_ = 0;
 
 #if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
@@ -441,7 +453,8 @@ class XThread : public XObject {
   rex::thread::global_critical_region global_critical_region_;
   uint32_t apc_lock_old_irql_ = 0;
 
-  std::unique_ptr<rex::thread::Thread> thread_ = nullptr;
+  // Shared with the guest-stop registry so a stop can observe native exit.
+  std::shared_ptr<rex::thread::Thread> thread_ = nullptr;
   rex::thread::Fiber* main_fiber_ = nullptr;
 };
 
