@@ -125,6 +125,9 @@ struct RecompilerConfig {
       knownIndirectCallHints;  ///< bctr addresses that are vtable/computed calls
   std::vector<uint32_t> exceptionHandlerFuncHints;  ///< Additional exception handler addresses
 
+  // Kept last so positional initializers of earlier members keep their meaning.
+  bool elideAtomicInterruptWindows = false;
+
   /**
    * Load configuration from a TOML file.
    *

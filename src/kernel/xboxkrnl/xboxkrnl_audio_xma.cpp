@@ -23,6 +23,7 @@
 #include <rex/types.h>
 #include <rex/runtime.h>
 #include <rex/system/kernel_state.h>
+#include <rex/system/xthread.h>
 #include <rex/system/xtypes.h>
 
 namespace rex::kernel::xboxkrnl {
@@ -348,6 +349,7 @@ u32 XMABlockWhileInUse_entry(mapped_void context_ptr) {
       break;
     }
     rex::thread::Sleep(std::chrono::milliseconds(1));
+    rex::system::XThread::ParkIfStopping();
   } while (true);
   return 0;
 }

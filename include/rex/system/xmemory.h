@@ -10,6 +10,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -222,6 +223,15 @@ class BaseHeap {
   // range.
   rex::memory::PageAccess QueryRangeAccess(uint32_t low_address, uint32_t high_address);
 
+  // False when a page table write was in flight; use QueryRangeAccessLocked then.
+  bool TryQueryRangeAccessLockFree(uint32_t low_address, uint32_t high_address,
+                                   rex::memory::PageAccess* out_access);
+  rex::memory::PageAccess QueryRangeAccessLocked(uint32_t low_address, uint32_t high_address);
+
+  uint64_t page_table_sequence() const {
+    return page_table_sequence_.load(std::memory_order_acquire);
+  }
+
   bool Save(stream::ByteStream* stream);
   bool Restore(stream::ByteStream* stream);
 
@@ -229,6 +239,20 @@ class BaseHeap {
 
  protected:
   BaseHeap();
+
+  // Brackets page table writes so lock-free readers detect them. Construct it after the global
+  // critical region and before the first host access change it covers; hold it until the table
+  // and host access agree again.
+  class PageTableWrite {
+   public:
+    explicit PageTableWrite(BaseHeap& heap);
+    ~PageTableWrite();
+    PageTableWrite(const PageTableWrite&) = delete;
+    PageTableWrite& operator=(const PageTableWrite&) = delete;
+
+   private:
+    BaseHeap& heap_;
+  };
 
   // Callers must hold the global critical region - see
   // AcquireHostPageReconcileLock.
@@ -259,6 +283,9 @@ class BaseHeap {
   rex::thread::global_critical_region global_critical_region_;
   std::recursive_mutex heap_mutex_;
   std::vector<PageEntry> page_table_;
+  // Seqlock over page_table_: odd while a write is in flight; writers hold heap_mutex_.
+  std::atomic<uint64_t> page_table_sequence_{0};
+  uint32_t page_table_write_depth_ = 0;
 };
 
 // Normal heap allowing allocations from guest virtual address ranges.

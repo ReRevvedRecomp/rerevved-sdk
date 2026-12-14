@@ -12,6 +12,7 @@
 #include <rex/rex_app.h>
 
 #include <cstdlib>
+#include <exception>
 
 #include <rex/assert.h>
 #include <rex/cvar.h>
@@ -170,6 +171,28 @@ std::string ProbeWritableDirectory(const std::filesystem::path& dir) {
 
 }  // namespace
 
+namespace {
+
+void LogCloseStepFailure(const char* step, const char* what) noexcept {
+  try {
+    REXLOG_ERROR("Close step '{}' threw: {}; continuing.", step, what);
+  } catch (...) {}
+}
+
+// A throwing title or plugin callback must not escape the close or skip later steps.
+template <typename Fn>
+void RunCloseStep(const char* step, Fn&& fn) noexcept {
+  try {
+    fn();
+  } catch (const std::exception& ex) {
+    LogCloseStepFailure(step, ex.what());
+  } catch (...) {
+    LogCloseStepFailure(step, "unknown exception");
+  }
+}
+
+}  // namespace
+
 namespace rex {
 
 // --- ReXApp ---
@@ -208,10 +231,14 @@ system::AchievementManager& ReXApp::achievements() const {
 }
 
 bool ReXApp::OnInitialize() {
-  if (!SetupEnvironment())
+  if (!SetupEnvironment()) {
+    NoteStartFailure();
     return false;
-  if (!SetupPresentation())
+  }
+  if (!SetupPresentation()) {
+    NoteStartFailure();
     return false;
+  }
 
   auto paths = OnFinalizePaths(resolved_defaults_, MakeResumeCallback());
   if (!paths) {
@@ -220,8 +247,10 @@ bool ReXApp::OnInitialize() {
     return true;
   }
 
-  if (!ConstructRuntime(*paths))
+  if (!ConstructRuntime(*paths)) {
+    NoteStartFailure();
     return false;
+  }
   LaunchModule();
   return true;
 }
@@ -811,6 +840,7 @@ void ReXApp::LaunchModule() {
 
     auto main_thread = runtime_->PrepareModuleLaunch();
     if (!main_thread) {
+      NoteStartFailure();
       REXLOG_ERROR("Failed to launch module");
       app_context().QuitFromUIThread();
       return;
@@ -836,10 +866,21 @@ void ReXApp::LaunchModule() {
 
     module_thread_ = std::thread([this, main_thread = std::move(main_thread)]() mutable {
       main_thread->Wait(0, 0, 0, nullptr);
-      OnGuestThreadExit(main_thread.get());
+      // The title ending on its own starts the close too; arm before any callback or log.
+      const bool bounded = bounded_close_enabled_.load(std::memory_order_acquire);
+      if (bounded) {
+        ArmCloseDeadline();
+        RunCloseStep("OnGuestThreadExit", [&] { OnGuestThreadExit(main_thread.get()); });
+      } else {
+        OnGuestThreadExit(main_thread.get());
+      }
       REXLOG_INFO("Execution complete");
       if (!shutting_down_.load(std::memory_order_acquire)) {
-        app_context().CallInUIThread([this]() { app_context().QuitFromUIThread(); });
+        if (bounded) {
+          app_context().CallInUIThread([this]() { RunBoundedClose(); });
+        } else {
+          app_context().CallInUIThread([this]() { app_context().QuitFromUIThread(); });
+        }
       }
     });
   });
@@ -850,6 +891,7 @@ std::function<void(PathConfig)> ReXApp::MakeResumeCallback() {
     if (shutting_down_.load(std::memory_order_acquire))
       return;
     if (!ConstructRuntime(std::move(paths))) {
+      NoteStartFailure();
       app_context().QuitFromUIThread();
       return;
     }
@@ -869,8 +911,143 @@ void ReXApp::ShutdownModPlugins() {
   mod_plugin_ids_.clear();
 }
 
+void ReXApp::ShutdownModPluginsBounded() {
+  for (auto& plugin : mod_plugins_) {
+    RunCloseStep("mod plugin shutdown", [&] { plugin->OnShutdown(); });
+  }
+  mod_plugins_.clear();
+  mod_plugin_ids_.clear();
+}
+
+std::string ReXApp::DescribeGuestStop(const system::GuestStopResult& result) {
+  const char* status = "unknown";
+  switch (result.status) {
+    case system::GuestStopStatus::kStopped:
+      status = "stopped";
+      break;
+    case system::GuestStopStatus::kIncomplete:
+      status = "incomplete";
+      break;
+    case system::GuestStopStatus::kUnknown:
+      break;
+  }
+  return fmt::format(
+      "Guest stop {}: parked={} exited={} unstarted={} stragglers={} blocked={}; "
+      "hard-exiting process.",
+      status, result.parked_count, result.exited_count, result.unstarted_count,
+      result.stragglers.size(), result.blocked_count);
+}
+
+bool ReXApp::EnableBoundedClose(const BoundedCloseOptions& options) {
+  if (options.total_timeout <= std::chrono::milliseconds::zero() ||
+      options.guest_stop_timeout <= std::chrono::milliseconds::zero() ||
+      options.total_timeout > std::chrono::hours(24) ||
+      options.guest_stop_timeout > std::chrono::hours(24) ||
+      bounded_close_enabled_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  return InstallBoundedClose(options, CloseWatchdog::Create(options.watchdog_exit_code));
+}
+
+bool ReXApp::InstallBoundedClose(const BoundedCloseOptions& options,
+                                 std::unique_ptr<CloseWatchdog> watchdog) {
+  if (!watchdog) {
+    return false;
+  }
+  bounded_close_options_ = options;
+  close_watchdog_ = std::move(watchdog);
+  bounded_close_enabled_.store(true, std::memory_order_release);
+  return true;
+}
+
+void ReXApp::NoteStartFailure() noexcept {
+  bounded_exit_code_.store(static_cast<std::uint32_t>(EXIT_FAILURE), std::memory_order_release);
+  ArmCloseDeadline();
+}
+
+bool ReXApp::ArmCloseDeadline() noexcept {
+  if (!bounded_close_enabled_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  std::int64_t ticks = close_deadline_ticks_.load(std::memory_order_acquire);
+  if (ticks == 0) {
+    const auto deadline = std::chrono::steady_clock::now() + bounded_close_options_.total_timeout;
+    // Zero means unarmed, so keep a real tick count away from it.
+    std::int64_t candidate = std::max<std::int64_t>(deadline.time_since_epoch().count(), 1);
+    std::int64_t expected = 0;
+    ticks = close_deadline_ticks_.compare_exchange_strong(expected, candidate,
+                                                          std::memory_order_acq_rel)
+                ? candidate
+                : expected;
+  }
+  // Every caller passes the published deadline; Arm is first-wins, so a publisher suspended
+  // before its own call cannot leave the watchdog idle.
+  close_watchdog_->Arm(
+      std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(ticks)));
+  return true;
+}
+
+std::optional<std::chrono::steady_clock::time_point> ReXApp::close_deadline() const noexcept {
+  const std::int64_t ticks = close_deadline_ticks_.load(std::memory_order_acquire);
+  if (ticks == 0) {
+    return std::nullopt;
+  }
+  return std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(ticks));
+}
+
+void ReXApp::RunBoundedClose() {
+  ArmCloseDeadline();
+  const auto deadline = *close_deadline();
+  RunCloseStep("log", [] { REXLOG_INFO("Window closing, shutting down..."); });
+  shutting_down_.store(true, std::memory_order_release);
+
+  // A detached title with no Runtime unwinds normally, still under the armed deadline.
+  if (!runtime_ && !config_.graphics) {
+    ShutdownModPluginsBounded();
+    app_context().QuitFromUIThread();
+    return;
+  }
+
+  // The stop steps run once however the close is entered; the no-runtime unwind above does not
+  // count, since a runtime that appears later still needs them.
+  if (bounded_stop_started_.exchange(true, std::memory_order_acq_rel)) {
+    return;
+  }
+
+  RunCloseStep("OnBeforeGuestStop", [&] { OnBeforeGuestStop(deadline); });
+
+  system::GuestStopResult result;
+  result.status = system::GuestStopStatus::kStopped;
+  if (runtime_ && runtime_->kernel_state()) {
+    // Parked threads still report running, so TerminateTitle must not follow.
+    result.status = system::GuestStopStatus::kUnknown;
+    RunCloseStep("guest thread park", [&] {
+      const auto park_deadline = std::min(
+          deadline, std::chrono::steady_clock::now() + bounded_close_options_.guest_stop_timeout);
+      result = runtime_->kernel_state()->ParkGuestThreadsUntil(park_deadline);
+    });
+  }
+  RunCloseStep("OnAfterGuestStop", [&] { OnAfterGuestStop(result, deadline); });
+  ShutdownModPluginsBounded();
+  RunCloseStep("OnBeforeHardExit", [this] { OnBeforeHardExit(); });
+  RunCloseStep("final log", [&] { REXLOG_INFO("{}", DescribeGuestStop(result)); });
+  RunCloseStep("final flush", [] { rex::FlushLogging(); });
+  // Skips DLL detach and atexit handlers: a parked or straggling thread may hold a lock they
+  // need, and ordinary process exit would end the watchdog thread first.
+  const std::uint32_t exit_code = bounded_exit_code_.load(std::memory_order_acquire);
+  if (bounded_hard_exit_for_testing_) {
+    bounded_hard_exit_for_testing_(exit_code);
+    return;
+  }
+  rex::TerminateProcessNow(exit_code);
+}
+
 void ReXApp::OnClosing(ui::UIEvent& e) {
   (void)e;
+  if (bounded_close_enabled_.load(std::memory_order_acquire)) {
+    RunBoundedClose();
+    return;
+  }
   REXLOG_INFO("Window closing, shutting down...");
   shutting_down_.store(true, std::memory_order_release);
   ShutdownModPlugins();
@@ -1036,6 +1213,13 @@ void ReXApp::ShutdownOverlays(input::InputSystem* input_system) {
 }
 
 void ReXApp::OnDestroy() {
+  ArmCloseDeadline();
+  // A live runtime must not tear down under running guest threads; run the bounded sequence.
+  if (bounded_close_enabled_.load(std::memory_order_acquire) && runtime_ &&
+      !bounded_stop_started_.load(std::memory_order_acquire)) {
+    RunBoundedClose();
+    return;
+  }
   // Notify subclass before cleanup
   OnShutdown();
 

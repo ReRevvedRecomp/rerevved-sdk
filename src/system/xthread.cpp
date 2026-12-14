@@ -85,9 +85,17 @@ XThread::XThread(KernelState* kernel_state, uint32_t stack_size, uint32_t xapi_t
 
   // The kernel does not take a reference. We must unregister in the dtor.
   kernel_state_->RegisterThread(this);
+
+  if (guest_thread_) {
+    stop_entry_ = kernel_state_->guest_stop().Register(thread_id_);
+  }
 }
 
 XThread::~XThread() {
+  if (stop_entry_) {
+    kernel_state_->guest_stop().Retire(stop_entry_);
+  }
+
   if (main_fiber_) {
     main_fiber_->Destroy();
     main_fiber_ = nullptr;
@@ -135,7 +143,23 @@ XThread* XThread::GetCurrentThread() {
   return thread;
 }
 
+void XThread::ParkIfStopping() {
+  GuestStopRegistry::ParkIfStopping();
+}
+
+bool XThread::ParkForStop() {
+  return GuestStopRegistry::ParkCurrentThread();
+}
+
+bool XThread::CanParkForStop() {
+  return GuestStopRegistry::CurrentThreadCanPark();
+}
+
 void XThread::CheckTitleTermination() {
+  if (GuestStopRegistry::StopRequestedForCurrentThread()) {
+    GuestStopRegistry::ParkIfStopping();
+    return;
+  }
   XThread* self = GetBoundCurrentXThread();
   if (self && self->is_guest_thread() && self->is_running() &&
       self->kernel_state()->is_terminating_title()) {
@@ -175,6 +199,9 @@ void XThread::set_last_error(uint32_t error_code) {
 void XThread::set_name(const std::string_view name) {
   std::lock_guard<std::mutex> lock(thread_lock_);
   thread_name_ = fmt::format("{} ({:08X})", name, handle());
+  if (stop_entry_) {
+    stop_entry_->SetName(thread_name_);
+  }
 
   if (thread_) {
     // May be getting set before the thread is created.
@@ -431,6 +458,10 @@ X_STATUS XThread::Create() {
   // Always retain when starting - the thread owns itself until exited.
   RetainHandle();
 
+  if (stop_entry_) {
+    stop_entry_->SetDormant((creation_params_.creation_flags & X_CREATE_SUSPENDED) != 0);
+  }
+
   rex::thread::Thread::CreationParameters params;
   params.stack_size = 16_MiB;  // Allocate a big host stack.
   params.create_suspended = true;
@@ -449,10 +480,17 @@ X_STATUS XThread::Create() {
 
     // Execute user code.
     current_xthread_tls_ = this;
+    // May park instead of returning when a guest stop was already requested.
+    if (stop_entry_) {
+      kernel_state_->guest_stop().BeginExecution(stop_entry_);
+    }
     running_ = true;
     Execute();
     running_ = false;
     current_xthread_tls_ = nullptr;
+    if (stop_entry_) {
+      kernel_state_->guest_stop().MarkExiting(stop_entry_);
+    }
 
     PROFILE_THREAD_EXITED();
     PROFILE_THREAD_EXIT();
@@ -465,6 +503,39 @@ X_STATUS XThread::Create() {
     // TODO(benvanik): translate error?
     REXSYS_ERROR("CreateThread failed");
     return X_STATUS_NO_MEMORY;
+  }
+
+  if (stop_entry_) {
+    // The hooks own the native thread object, so a stop can still wake the
+    // thread and observe its exit after this XThread is destroyed.
+    std::shared_ptr<rex::thread::Thread> native = thread_;
+    GuestStopEntry::WakeFn wake = [native]() { native->QueueUserCallback([]() {}); };
+#if REX_PLATFORM_WIN32
+    // The handle is signaled only once the thread is really gone. Elsewhere
+    // it is signaled before pthread_exit unwinds, so the registry relies on the
+    // thread's own final thread-local teardown instead.
+    stop_entry_->SetNativeHooks(
+        std::move(wake), [native](std::chrono::steady_clock::time_point deadline) {
+          // Slices keep a finite remaining time below the INFINITE sentinel.
+          constexpr auto kSlice = std::chrono::milliseconds(0x7FFFFFFF);
+          for (;;) {
+            const auto now = std::chrono::steady_clock::now();
+            const auto remaining =
+                deadline > now ? std::chrono::ceil<std::chrono::milliseconds>(deadline - now)
+                               : std::chrono::milliseconds(0);
+            const auto slice = std::min<std::chrono::milliseconds>(remaining, kSlice);
+            if (rex::thread::Wait(native.get(), false, slice) ==
+                rex::thread::WaitResult::kSuccess) {
+              return true;
+            }
+            if (remaining <= kSlice) {
+              return false;
+            }
+          }
+        });
+#else
+    stop_entry_->SetNativeHooks(std::move(wake));
+#endif
   }
 
   // Set the thread name based on host ID (for easier debugging).
@@ -497,6 +568,8 @@ X_STATUS XThread::Exit(int exit_code) {
   // into pthread_exit(). Otherwise ReleaseHandle() below may delete `this`
   // while this method is still running.
   auto self = retain_object(this);
+
+  ParkIfStopping();
 
   // Mark as terminated before running down APCs.
   auto kthread = guest_object<X_KTHREAD>();
@@ -536,6 +609,14 @@ X_STATUS XThread::Exit(int exit_code) {
   PROFILE_THREAD_EXIT();
 
   running_ = false;
+  if (stop_entry_) {
+    // Last point where guest code can run; teardown above is complete.
+    kernel_state_->guest_stop().MarkExiting(stop_entry_);
+#if REX_PLATFORM_WIN32
+    // ExitThread skips destructors; drop the per-thread binding here.
+    GuestStopRegistry::ReleaseCurrentThreadBinding();
+#endif
+  }
   ReleaseHandle();
 
   // NOTE: this does not return!
@@ -559,10 +640,20 @@ X_STATUS XThread::Terminate(int exit_code) {
     // the thread object before Thread::Exit() reaches pthread_exit().
     auto self = retain_object(this);
     FreeStack();
+    if (stop_entry_) {
+      kernel_state_->guest_stop().MarkExiting(stop_entry_);
+#if REX_PLATFORM_WIN32
+      GuestStopRegistry::ReleaseCurrentThreadBinding();
+#endif
+    }
     ReleaseHandle();
     rex::thread::Thread::Exit(exit_code);
   } else {
     thread_->Terminate(exit_code);
+    if (stop_entry_) {
+      // The target may still be running until the host observes it gone.
+      kernel_state_->guest_stop().MarkExiting(stop_entry_);
+    }
     FreeStack();
     ReleaseHandle();
   }
@@ -930,6 +1021,9 @@ uint32_t XThread::suspend_count() {
 }
 
 X_STATUS XThread::Resume(uint32_t* out_suspend_count) {
+  if (stop_entry_) {
+    stop_entry_->SetDormant(false);
+  }
   auto guest_thread = guest_object<X_KTHREAD>();
   uint32_t unused_host_suspend_count = 0;
 
@@ -1016,7 +1110,9 @@ X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable, uint64_t in
   timeout_ms = chrono::Clock::ScaleGuestDurationMillis(timeout_ms);
   CheckTitleTermination();
   if (alertable) {
+    GuestStopBlockedScope blocked(/*alertable=*/true);
     auto result = rex::thread::AlertableSleep(std::chrono::milliseconds(timeout_ms));
+    blocked.End();
     CheckTitleTermination();
     switch (result) {
       default:
@@ -1033,7 +1129,9 @@ X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable, uint64_t in
         rex::thread::MaybeYield();
       }
     } else {
+      GuestStopBlockedScope blocked;
       rex::thread::Sleep(std::chrono::milliseconds(timeout_ms));
+      blocked.End();
     }
     CheckTitleTermination();
   }

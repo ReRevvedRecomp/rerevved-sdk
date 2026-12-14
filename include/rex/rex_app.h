@@ -12,6 +12,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -22,8 +23,10 @@
 #include <thread>
 #include <vector>
 
+#include <rex/close_watchdog.h>
 #include <rex/image_info.h>
 #include <rex/runtime.h>
+#include <rex/system/guest_stop.h>
 #include <rex/system/mod_plugin.h>
 #include <rex/system/mod_catalog.h>
 #include <rex/system/profile.h>
@@ -59,6 +62,13 @@ struct PathConfig {
   std::filesystem::path base_user_data_root;
   // Empty denotes the established default environment.
   std::string profile_id;
+};
+
+struct BoundedCloseOptions {
+  std::chrono::milliseconds total_timeout;
+  std::chrono::milliseconds guest_stop_timeout;
+  /// Keep within 0-255 for portability.
+  std::uint32_t watchdog_exit_code;
 };
 
 namespace ui {
@@ -105,6 +115,13 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
  public:
   ~ReXApp() override;
 
+  /// Any thread, including a guest thread in a title hook; allocates, locks and logs nothing.
+  /// One-shot; false when bounded close is not enabled. A title that quits the UI loop directly
+  /// must call this first, since queued UI work drains before teardown.
+  bool ArmCloseDeadline() noexcept;
+
+  std::optional<std::chrono::steady_clock::time_point> close_deadline() const noexcept;
+
  protected:
   ReXApp(ui::WindowedAppContext& ctx, std::string_view name, PPCImageInfo ppc_info,
          std::string_view usage = "");
@@ -136,6 +153,18 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
   /// the UI loop and ordinary teardown runs OnShutdown, ShutdownOverlays and
   /// OnDestroy.
   virtual void OnBeforeHardExit() {}
+
+  /// Only with EnableBoundedClose. Runs on the UI thread with guest threads still running; an
+  /// exception is logged and the close continues.
+  virtual void OnBeforeGuestStop(std::chrono::steady_clock::time_point deadline) { (void)deadline; }
+
+  /// Only with EnableBoundedClose. Runs on the UI thread after the park attempt. Parked threads
+  /// keep their locks, so do not wait on them. An exception is logged and the close continues.
+  virtual void OnAfterGuestStop(const system::GuestStopResult& result,
+                                std::chrono::steady_clock::time_point deadline) {
+    (void)result;
+    (void)deadline;
+  }
 
   /// Called after path defaults are computed, before Runtime is constructed.
   /// Override to adjust game/user/update data paths programmatically.
@@ -298,6 +327,11 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
   /// PrepareModuleLaunch, main thread resume, background wait.
   virtual void LaunchModule();
 
+  /// Opts in to the bounded close. Call during initialization, before guest code runs. Returns
+  /// false and keeps the ordinary close when a timeout is not positive, it is already enabled, or
+  /// the watchdog cannot be created.
+  bool EnableBoundedClose(const BoundedCloseOptions& options);
+
   // --- Accessors for subclass use ---
   Runtime* runtime() const { return runtime_.get(); }
   ui::Window* window() const { return window_.get(); }
@@ -346,6 +380,14 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
 
   std::function<void(PathConfig)> MakeResumeCallback();
   void ShutdownModPlugins();
+  bool InstallBoundedClose(const BoundedCloseOptions& options,
+                           std::unique_ptr<CloseWatchdog> watchdog);
+  void RunBoundedClose();
+  // Records a failed start for the exit code and arms the deadline. Call only where the app has
+  // decided to quit, never in a helper whose failure a caller can recover from.
+  void NoteStartFailure() noexcept;
+  void ShutdownModPluginsBounded();
+  static std::string DescribeGuestStop(const system::GuestStopResult& result);
   void ShutdownOverlays(input::InputSystem* input_system);
 
   // Stand up the ImGui overlay stack (drawer, F3/Backtick/F4 binds, dialogs)
@@ -397,6 +439,15 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
   std::unique_ptr<ui::Window> window_;
   std::thread module_thread_;
   std::atomic<bool> shutting_down_{false};
+  // Written once before guest code runs; the flag publishes the rest.
+  std::atomic<bool> bounded_close_enabled_{false};
+  BoundedCloseOptions bounded_close_options_{};
+  std::unique_ptr<CloseWatchdog> close_watchdog_;
+  std::atomic<std::int64_t> close_deadline_ticks_{0};
+  std::atomic<bool> bounded_stop_started_{false};
+  // 0, or EXIT_FAILURE after a failed start; read only by the bounded hard exit.
+  std::atomic<std::uint32_t> bounded_exit_code_{0};
+  std::function<void(std::uint32_t)> bounded_hard_exit_for_testing_;
   std::unique_ptr<ui::ImmediateDrawer> immediate_drawer_;
   std::unique_ptr<ui::ImGuiDrawer> imgui_drawer_;
   bool overlays_shutdown_ = false;

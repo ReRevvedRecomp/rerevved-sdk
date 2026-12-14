@@ -185,6 +185,42 @@ terminates the title and hard-exits. `OnBeforeHardExit()` runs on the UI thread
 after title termination, immediately before the hard exit. Its default is a
 no-op.
 
+A title can opt in to a bounded close by calling
+`EnableBoundedClose({total_timeout, guest_stop_timeout, watchdog_exit_code})`
+during initialization, before guest code runs. It returns false, and the close
+stays as above, when a timeout is not positive (or exceeds 24 hours), it was
+already enabled, or the `rex::CloseWatchdog` cannot be created. A second call
+returns false and leaves the first configuration and watchdog in force; bounded
+close stays enabled. Once enabled,
+`ArmCloseDeadline()` starts one irreversible deadline of `total_timeout`. It is
+safe from any thread, including a guest thread inside a title hook, and
+allocates, locks and logs nothing, so call it before anything else there; later
+calls keep the first deadline. `close_deadline()` returns it for the title's own
+waits. `OnClosing` arms it first if no one has, and the title ending on its own
+and `OnDestroy()` arm it too. When the deadline passes the watchdog ends the
+process with `watchdog_exit_code`, skipping atexit handlers and logging. The
+enabled close runs `OnBeforeGuestStop(deadline)` with guest threads still
+running, then
+`KernelState::ParkGuestThreadsUntil(min(deadline, now + guest_stop_timeout))`
+instead of `TerminateTitle()`, then `OnAfterGuestStop(result, deadline)`, mod
+plugin shutdown, `OnBeforeHardExit()`, a logging flush, and
+`rex::TerminateProcessNow` with exit code 0, or `EXIT_FAILURE` when the sequence runs
+because initialization or launch failed; it runs no DLL detach or atexit handlers.
+Parked threads keep their locks, so `OnAfterGuestStop` and later steps must not
+wait on guest threads. A guest thread blocked in a guest kernel wait or delay
+while holding no `GuestStopDeferral` counts as stopped (`blocked_count`): it
+parks if it ever wakes and runs no more guest code, but it has not released
+what it waits on. One blocked inside a deferral is a straggler with `blocked`
+set. `XThread::ParkForStop()` parks the calling guest thread immediately and
+irreversibly, before any stop request, for a host that has committed to closing
+and wants a thread to stop at a point it chose; the later stop counts it as
+parked. It returns false and does nothing on a non-guest thread or under a
+deferral. With no kernel state the result is `kStopped` with zero
+counts. An exception from a callback or plugin is logged and the sequence
+continues. A detached title with no Runtime keeps its normal unwind, under the
+armed deadline. A guest that calls the title-termination exports still takes
+the `TerminateTitle()` path.
+
 When the host GPU device is lost (D3D12 device removal or a Vulkan device lost
 result), `GraphicsSystem::OnHostGpuLossFromAnyThread` acts once, from any
 thread. It posts to the UI thread, where a native message box says the graphics

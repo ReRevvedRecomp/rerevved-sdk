@@ -8,6 +8,7 @@ add_library(rexcore OBJECT
     bit_stream.cpp
     byte_stream.cpp
     clock.cpp
+    close_watchdog.cpp
     crash_report.cpp
     cvar.cpp
     exception_handler.cpp
@@ -56,6 +57,7 @@ if(WIN32)
     target_sources(rexcore PRIVATE
         atomic_win.cpp
         clock_win.cpp
+        close_watchdog_win.cpp
         dbg_win.cpp
         dynlib_win.cpp
         exception_handler_win.cpp
@@ -83,6 +85,7 @@ elseif(UNIX)
     target_sources(rexcore PRIVATE
         atomic_posix.cpp
         clock_posix.cpp
+        close_watchdog_posix.cpp
         dbg_posix.cpp
         dynlib_posix.cpp
         exception_handler_posix.cpp

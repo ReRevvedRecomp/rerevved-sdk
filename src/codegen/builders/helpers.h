@@ -275,13 +275,19 @@ inline const char* getStoreMacro(BuilderContext& ctx, const char* normal_macro,
  * @param reserved_field The reserved register field (e.g., "u32", "u64")
  */
 inline void emitAtomicLoadReserve(BuilderContext& ctx, const char* ptr_type, const char* bswap_func,
-                                  const char* reserved_field) {
+                                  const char* reserved_field, bool relaxed_atomic) {
   ctx.print("\t{} = ", ctx.ea());
   if (ctx.insn.operands[1] != 0)
     ctx.print("{}.u32 + ", ctx.r(ctx.insn.operands[1]));
   ctx.println("{}.u32;", ctx.r(ctx.insn.operands[2]));
-  ctx.println("\t{}.{} = *({}*)REX_RAW_ADDR({});", ctx.reserved(), reserved_field, ptr_type,
-              ctx.ea());
+  if (relaxed_atomic) {
+    // Without the global lock another window's compare-and-swap may hit this word.
+    ctx.println("\t{}.{} = __atomic_load_n(({}*)REX_RAW_ADDR({}), __ATOMIC_RELAXED);",
+                ctx.reserved(), reserved_field, ptr_type, ctx.ea());
+  } else {
+    ctx.println("\t{}.{} = *({}*)REX_RAW_ADDR({});", ctx.reserved(), reserved_field, ptr_type,
+                ctx.ea());
+  }
   ctx.println("\t{}.u64 = {}({}.{});", ctx.r(ctx.insn.operands[0]), bswap_func, ctx.reserved(),
               reserved_field);
 }

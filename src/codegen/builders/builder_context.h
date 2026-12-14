@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 
 #include <fmt/core.h>
 
@@ -97,6 +98,9 @@ struct BuilderContext {
 
   /// Pointer to active jump table for bctr dispatch, or nullptr
   const JumpTable* activeJumpTable = nullptr;
+
+  /// Disable, reservation load and restore addresses of elided windows.
+  const std::unordered_set<uint32_t>* elidedLockSites = nullptr;
 
   /// Get the recompiler configuration
   const RecompilerConfig& config() const;

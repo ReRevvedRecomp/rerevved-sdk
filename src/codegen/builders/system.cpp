@@ -12,6 +12,8 @@
 #include "builder_context.h"
 #include "helpers.h"
 
+#include "../atomic_window.h"
+
 namespace rex::codegen {
 
 //=============================================================================
@@ -325,8 +327,9 @@ bool build_mtmsrd(BuilderContext& ctx) {
     // Global lock mechanism:
     // R13 = enter lock (disable interrupts)
     // Other = leave lock (enable interrupts)
-    uint32_t src_reg = ctx.insn.operands[0];
-    if (src_reg == 13) {
+    if (ctx.elidedLockSites->count(ctx.base))
+      return true;
+    if (IsInterruptDisableMsr(ctx.insn)) {
       ctx.println("\tREX_ENTER_GLOBAL_LOCK();");
     } else {
       ctx.println("\tREX_LEAVE_GLOBAL_LOCK();");

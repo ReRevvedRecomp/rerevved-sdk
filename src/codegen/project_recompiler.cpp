@@ -127,6 +127,9 @@ std::string FingerprintModule(const RecompilerConfig& cfg,
       fmt::format("max_jump_table_entries={}", REXCVAR_GET(max_jump_table_entries)),
       fmt::format("max_blocks_per_function={}", REXCVAR_GET(max_blocks_per_function)),
   };
+  // Appended only when on, so option-off fingerprints match earlier SDK builds.
+  if (cfg.elideAtomicInterruptWindows)
+    flags.push_back("elide_atomic_interrupt_windows=true");
 
   return ComputeInputFingerprint(inputs, sdkVersion, flags);
 }

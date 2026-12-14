@@ -1033,6 +1033,30 @@ uint32_t FromPageAccess(rex::memory::PageAccess protect) {
   return memory::kMemoryProtectNoAccess;
 }
 
+namespace {
+
+// Page entries are read lock-free as whole words, so every access after
+// Initialize goes through this load/store pair (never a plain read or write).
+PageEntry LoadPageEntry(const PageEntry& entry) {
+  PageEntry copy;
+  copy.qword =
+      std::atomic_ref<uint64_t>(const_cast<uint64_t&>(entry.qword)).load(std::memory_order_relaxed);
+  return copy;
+}
+
+void StorePageEntry(PageEntry& entry, uint64_t qword) {
+  std::atomic_ref<uint64_t>(entry.qword).store(qword, std::memory_order_relaxed);
+}
+
+template <typename Fn>
+void UpdatePageEntry(PageEntry& entry, Fn&& fn) {
+  PageEntry updated = LoadPageEntry(entry);
+  fn(updated);
+  StorePageEntry(entry, updated.qword);
+}
+
+}  // namespace
+
 BaseHeap::BaseHeap() : membase_(nullptr), heap_base_(0), heap_size_(0), page_size_(0) {}
 
 BaseHeap::~BaseHeap() = default;
@@ -1075,7 +1099,7 @@ bool BaseHeap::SyncHostPageAccess(uint32_t start_page_number, uint32_t end_page_
     bool has_write = false;
     bool has_committed = false;
     for (uint32_t page_number = guest_page_start; page_number <= guest_page_end; ++page_number) {
-      const auto& page_entry = page_table_[page_number];
+      const PageEntry page_entry = LoadPageEntry(page_table_[page_number]);
       if (!(page_entry.state & memory::kMemoryAllocationCommit)) {
         continue;
       }
@@ -1168,7 +1192,7 @@ void BaseHeap::Initialize(memory::Memory* memory, uint8_t* membase, HeapType hea
 void BaseHeap::Dispose() {
   // Walk table and release all regions.
   for (uint32_t page_number = 0; page_number < page_table_.size(); ++page_number) {
-    auto& page_entry = page_table_[page_number];
+    const PageEntry page_entry = LoadPageEntry(page_table_[page_number]);
     if (page_entry.state) {
       rex::memory::DeallocFixed(TranslateRelative(page_number << page_size_shift_), 0,
                                 rex::memory::DeallocationType::kRelease);
@@ -1190,7 +1214,7 @@ void BaseHeap::DumpMap() {
   bool is_empty_span = false;
   uint32_t empty_span_start = 0;
   for (uint32_t i = 0; i < uint32_t(page_table_.size()); ++i) {
-    auto& page = page_table_[i];
+    const PageEntry page = LoadPageEntry(page_table_[i]);
     if (!page.state) {
       if (!is_empty_span) {
         is_empty_span = true;
@@ -1237,7 +1261,7 @@ uint32_t BaseHeap::GetUnreservedPageCount() {
   uint32_t empty_span_start = 0;
   uint32_t size = uint32_t(page_table_.size());
   for (uint32_t i = 0; i < size; ++i) {
-    auto& page = page_table_[i];
+    const PageEntry page = LoadPageEntry(page_table_[i]);
     if (!page.state) {
       if (!is_empty_span) {
         is_empty_span = true;
@@ -1261,7 +1285,7 @@ bool BaseHeap::Save(stream::ByteStream* stream) {
   REXSYS_DEBUG("Heap {:08X}-{:08X}", heap_base_, heap_base_ + (heap_size_ - 1));
 
   for (size_t i = 0; i < page_table_.size(); i++) {
-    auto& page = page_table_[i];
+    const PageEntry page = LoadPageEntry(page_table_[i]);
     stream->Write(page.qword);
     if (!page.state) {
       // Unallocated.
@@ -1291,13 +1315,13 @@ bool BaseHeap::Restore(stream::ByteStream* stream) {
   const bool reconcile_host_pages = page_size_ < host_page_size;
   uint32_t writable_host_page = UINT32_MAX;
 
-  // Restore doesn't take heap_mutex_, but SyncHostPageAccess below still needs
-  // the global critical region held by its caller.
   auto global_lock = AcquireHostPageReconcileLock();
+  PageTableWrite table_write(*this);
 
   for (size_t i = 0; i < page_table_.size(); i++) {
-    auto& page = page_table_[i];
+    PageEntry page;
     page.qword = stream->Read<uint64_t>();
+    StorePageEntry(page_table_[i], page.qword);
     if (!page.state) {
       // Unallocated.
       continue;
@@ -1359,7 +1383,10 @@ bool BaseHeap::Restore(stream::ByteStream* stream) {
 
 void BaseHeap::Reset() {
   // TODO(DrChat): protect pages.
-  std::memset(page_table_.data(), 0, sizeof(PageEntry) * page_table_.size());
+  PageTableWrite table_write(*this);
+  for (PageEntry& page_entry : page_table_) {
+    StorePageEntry(page_entry, 0);
+  }
   // TODO(Triang3l): Remove access callbacks from pages if this is a physical
   // memory heap.
 }
@@ -1439,7 +1466,7 @@ bool BaseHeap::AllocFixed(uint32_t base_address, uint32_t size, uint32_t alignme
   // - If we are committing it's ok for pages within the range to already be
   //   committed.
   for (uint32_t page_number = start_page_number; page_number <= end_page_number; ++page_number) {
-    uint32_t state = page_table_[page_number].state;
+    uint32_t state = LoadPageEntry(page_table_[page_number]).state;
     if ((allocation_type == memory::kMemoryAllocationReserve) && state) {
       // Already reserved.
       REXSYS_ERROR(
@@ -1456,6 +1483,8 @@ bool BaseHeap::AllocFixed(uint32_t base_address, uint32_t size, uint32_t alignme
       break;
     }
   }
+
+  PageTableWrite table_write(*this);
 
   // Allocate from host.
   if (allocation_type == memory::kMemoryAllocationReserve) {
@@ -1475,18 +1504,19 @@ bool BaseHeap::AllocFixed(uint32_t base_address, uint32_t size, uint32_t alignme
 
   // Set page state.
   for (uint32_t page_number = start_page_number; page_number <= end_page_number; ++page_number) {
-    auto& page_entry = page_table_[page_number];
-    if (allocation_type & memory::kMemoryAllocationReserve) {
-      if (!page_entry.state) {
-        unreserved_page_count_--;
+    UpdatePageEntry(page_table_[page_number], [&](PageEntry& page_entry) {
+      if (allocation_type & memory::kMemoryAllocationReserve) {
+        if (!page_entry.state) {
+          unreserved_page_count_--;
+        }
+        // Region is based on reservation.
+        page_entry.base_address = start_page_number;
+        page_entry.region_page_count = page_count;
       }
-      // Region is based on reservation.
-      page_entry.base_address = start_page_number;
-      page_entry.region_page_count = page_count;
-    }
-    page_entry.allocation_protect = protect;
-    page_entry.current_protect = protect;
-    page_entry.state = memory::kMemoryAllocationReserve | allocation_type;
+      page_entry.allocation_protect = protect;
+      page_entry.current_protect = protect;
+      page_entry.state = memory::kMemoryAllocationReserve | allocation_type;
+    });
   }
 
   if (!SyncHostPageAccess(start_page_number, end_page_number)) {
@@ -1547,7 +1577,7 @@ bool BaseHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint32_t 
     max_base_page_number -= max_base_page_number % page_scan_stride;
     for (int64_t base_page_number = max_base_page_number; base_page_number >= low_page_number;
          base_page_number -= page_scan_stride) {
-      if (page_table_[base_page_number].state != 0) {
+      if (LoadPageEntry(page_table_[base_page_number]).state != 0) {
         // Base page not free, skip to next usable page.
         continue;
       }
@@ -1558,7 +1588,7 @@ bool BaseHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint32_t 
       bool any_taken = false;
       for (uint32_t page_number = uint32_t(base_page_number);
            !any_taken && page_number <= end_page_number; ++page_number) {
-        bool is_free = page_table_[page_number].state == 0;
+        bool is_free = LoadPageEntry(page_table_[page_number]).state == 0;
         if (!is_free) {
           // At least one page in the range is used, skip to next.
           // We know we'll be starting at least before this page.
@@ -1585,7 +1615,7 @@ bool BaseHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint32_t 
   } else {
     for (uint32_t base_page_number = low_page_number; base_page_number <= max_base_page_number;
          base_page_number += page_scan_stride) {
-      if (page_table_[base_page_number].state != 0) {
+      if (LoadPageEntry(page_table_[base_page_number]).state != 0) {
         // Base page not free, skip to next usable page.
         continue;
       }
@@ -1595,7 +1625,7 @@ bool BaseHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint32_t 
       bool any_taken = false;
       for (uint32_t page_number = base_page_number; !any_taken && page_number <= end_page_number;
            ++page_number) {
-        bool is_free = page_table_[page_number].state == 0;
+        bool is_free = LoadPageEntry(page_table_[page_number]).state == 0;
         if (!is_free) {
           // At least one page in the range is used, skip to next.
           // We know we'll be starting at least after this page.
@@ -1620,6 +1650,8 @@ bool BaseHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint32_t 
     return false;
   }
 
+  PageTableWrite table_write(*this);
+
   // Allocate from host.
   if (allocation_type == memory::kMemoryAllocationReserve) {
     // Reserve is not needed, as we are mapped already.
@@ -1638,15 +1670,16 @@ bool BaseHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint32_t 
 
   // Set page state.
   for (uint32_t page_number = start_page_number; page_number <= end_page_number; ++page_number) {
-    auto& page_entry = page_table_[page_number];
-    if (!page_entry.state) {
-      unreserved_page_count_--;
-    }
-    page_entry.base_address = start_page_number;
-    page_entry.region_page_count = page_count;
-    page_entry.allocation_protect = protect;
-    page_entry.current_protect = protect;
-    page_entry.state = memory::kMemoryAllocationReserve | allocation_type;
+    UpdatePageEntry(page_table_[page_number], [&](PageEntry& page_entry) {
+      if (!page_entry.state) {
+        unreserved_page_count_--;
+      }
+      page_entry.base_address = start_page_number;
+      page_entry.region_page_count = page_count;
+      page_entry.allocation_protect = protect;
+      page_entry.current_protect = protect;
+      page_entry.state = memory::kMemoryAllocationReserve | allocation_type;
+    });
   }
 
   if (!SyncHostPageAccess(start_page_number, end_page_number)) {
@@ -1675,6 +1708,8 @@ bool BaseHeap::Decommit(uint32_t address, uint32_t size) {
   auto global_lock = AcquireHostPageReconcileLock();
   std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
 
+  PageTableWrite table_write(*this);
+
   // Release from host.
   // TODO(benvanik): find a way to actually decommit memory;
   //     mapped memory cannot be decommitted.
@@ -1688,8 +1723,9 @@ bool BaseHeap::Decommit(uint32_t address, uint32_t size) {
 
   // Perform table change.
   for (uint32_t page_number = start_page_number; page_number <= end_page_number; ++page_number) {
-    auto& page_entry = page_table_[page_number];
-    page_entry.state &= ~memory::kMemoryAllocationCommit;
+    UpdatePageEntry(page_table_[page_number], [](PageEntry& page_entry) {
+      page_entry.state &= ~memory::kMemoryAllocationCommit;
+    });
   }
 
   if (!SyncHostPageAccess(start_page_number, end_page_number)) {
@@ -1707,7 +1743,7 @@ bool BaseHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
 
   // Given address must be a region base address.
   uint32_t base_page_number = (base_address - heap_base_) >> page_size_shift_;
-  auto base_page_entry = page_table_[base_page_number];
+  const PageEntry base_page_entry = LoadPageEntry(page_table_[base_page_number]);
   if (base_page_entry.base_address != base_page_number) {
     REXSYS_ERROR("BaseHeap::Release failed because address is not a region start");
     return false;
@@ -1721,6 +1757,8 @@ bool BaseHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
   if (out_region_size) {
     *out_region_size = (base_page_entry.region_page_count << page_size_shift_);
   }
+
+  PageTableWrite table_write(*this);
 
   // Release from host not needed as mapping reserves the range for us.
   // TODO(benvanik): protect with NOACCESS?
@@ -1749,8 +1787,7 @@ bool BaseHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
   // Perform table change.
   uint32_t end_page_number = base_page_number + base_page_entry.region_page_count - 1;
   for (uint32_t page_number = base_page_number; page_number <= end_page_number; ++page_number) {
-    auto& page_entry = page_table_[page_number];
-    page_entry.qword = 0;
+    StorePageEntry(page_table_[page_number], 0);
     unreserved_page_count_++;
   }
 
@@ -1802,7 +1839,7 @@ bool BaseHeap::Protect(uint32_t address, uint32_t size, uint32_t protect, uint32
   // Ensure all pages are in the same reserved region and all are committed.
   uint32_t first_base_address = UINT_MAX;
   for (uint32_t page_number = start_page_number; page_number <= end_page_number; ++page_number) {
-    auto page_entry = page_table_[page_number];
+    const PageEntry page_entry = LoadPageEntry(page_table_[page_number]);
     if (first_base_address == UINT_MAX) {
       first_base_address = page_entry.base_address;
     } else if (first_base_address != page_entry.base_address) {
@@ -1814,6 +1851,8 @@ bool BaseHeap::Protect(uint32_t address, uint32_t size, uint32_t protect, uint32
       return false;
     }
   }
+
+  PageTableWrite table_write(*this);
 
   // Change host protection directly when guest pages are at least as large as
   // host pages. Smaller guest pages are reconciled after the page table update.
@@ -1832,14 +1871,14 @@ bool BaseHeap::Protect(uint32_t address, uint32_t size, uint32_t protect, uint32
     }
   } else {
     if (old_protect) {
-      *old_protect = page_table_[start_page_number].current_protect;
+      *old_protect = LoadPageEntry(page_table_[start_page_number]).current_protect;
     }
   }
 
   // Perform table change.
   for (uint32_t page_number = start_page_number; page_number <= end_page_number; ++page_number) {
-    auto& page_entry = page_table_[page_number];
-    page_entry.current_protect = protect;
+    UpdatePageEntry(page_table_[page_number],
+                    [&](PageEntry& page_entry) { page_entry.current_protect = protect; });
   }
 
   if (!SyncHostPageAccess(start_page_number, end_page_number)) {
@@ -1858,7 +1897,7 @@ bool BaseHeap::QueryRegionInfo(uint32_t base_address, HeapAllocationInfo* out_in
 
   std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
 
-  auto start_page_entry = page_table_[start_page_number];
+  const PageEntry start_page_entry = LoadPageEntry(page_table_[start_page_number]);
   out_info->base_address = base_address;
   out_info->allocation_base = 0;
   out_info->allocation_protect = 0;
@@ -1878,7 +1917,7 @@ bool BaseHeap::QueryRegionInfo(uint32_t base_address, HeapAllocationInfo* out_in
     for (uint32_t page_number = start_page_number;
          page_number < start_page_entry.base_address + start_page_entry.region_page_count;
          ++page_number) {
-      auto page_entry = page_table_[page_number];
+      const PageEntry page_entry = LoadPageEntry(page_table_[page_number]);
       if (page_entry.base_address != start_page_entry.base_address ||
           page_entry.state != start_page_entry.state ||
           page_entry.current_protect != start_page_entry.current_protect) {
@@ -1891,7 +1930,7 @@ bool BaseHeap::QueryRegionInfo(uint32_t base_address, HeapAllocationInfo* out_in
     // Free region.
     for (uint32_t page_number = start_page_number; page_number < page_table_.size();
          ++page_number) {
-      auto page_entry = page_table_[page_number];
+      const PageEntry page_entry = LoadPageEntry(page_table_[page_number]);
       if (page_entry.state) {
         // First non-free page; done with region.
         break;
@@ -1910,7 +1949,7 @@ bool BaseHeap::QuerySize(uint32_t address, uint32_t* out_size) {
     return false;
   }
   std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
-  auto page_entry = page_table_[page_number];
+  const PageEntry page_entry = LoadPageEntry(page_table_[page_number]);
   *out_size = (page_entry.region_page_count << page_size_shift_);
   return true;
 }
@@ -1923,7 +1962,7 @@ bool BaseHeap::QueryBaseAndSize(uint32_t* in_out_address, uint32_t* out_size) {
     return false;
   }
   std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
-  auto page_entry = page_table_[page_number];
+  const PageEntry page_entry = LoadPageEntry(page_table_[page_number]);
   *in_out_address = (page_entry.base_address << page_size_shift_);
   *out_size = (page_entry.region_page_count << page_size_shift_);
   return true;
@@ -1937,40 +1976,109 @@ bool BaseHeap::QueryProtect(uint32_t address, uint32_t* out_protect) {
     return false;
   }
   std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
-  auto page_entry = page_table_[page_number];
+  const PageEntry page_entry = LoadPageEntry(page_table_[page_number]);
   *out_protect = page_entry.current_protect;
   return true;
 }
 
+BaseHeap::PageTableWrite::PageTableWrite(BaseHeap& heap) : heap_(heap) {
+  heap_.heap_mutex_.lock();
+  if (heap_.page_table_write_depth_++ == 0) {
+    const uint64_t sequence = heap_.page_table_sequence_.load(std::memory_order_relaxed);
+    heap_.page_table_sequence_.store(sequence + 1, std::memory_order_relaxed);
+    // Orders the odd store before the entry stores that follow.
+    std::atomic_thread_fence(std::memory_order_release);
+  }
+}
+
+BaseHeap::PageTableWrite::~PageTableWrite() {
+  if (--heap_.page_table_write_depth_ == 0) {
+    const uint64_t sequence = heap_.page_table_sequence_.load(std::memory_order_relaxed);
+    heap_.page_table_sequence_.store(sequence + 1, std::memory_order_release);
+  }
+  heap_.heap_mutex_.unlock();
+}
+
+namespace {
+
+struct RangeAccessBits {
+  bool all_readable = true;
+  bool all_writable = true;
+
+  void Add(uint32_t page_protect) {
+    if (!(page_protect & memory::kMemoryProtectRead)) {
+      all_readable = false;
+    }
+    if (!(page_protect & memory::kMemoryProtectWrite) &&
+        !(page_protect & memory::kMemoryProtectWriteCombine)) {
+      all_writable = false;
+    }
+  }
+
+  rex::memory::PageAccess Result() const {
+    if (all_readable && all_writable) {
+      return rex::memory::PageAccess::kReadWrite;
+    } else if (all_readable) {
+      return rex::memory::PageAccess::kReadOnly;
+    }
+    return rex::memory::PageAccess::kNoAccess;
+  }
+};
+
+}  // namespace
+
 rex::memory::PageAccess BaseHeap::QueryRangeAccess(uint32_t low_address, uint32_t high_address) {
+  rex::memory::PageAccess access;
+  if (TryQueryRangeAccessLockFree(low_address, high_address, &access)) {
+    return access;
+  }
+  return QueryRangeAccessLocked(low_address, high_address);
+}
+
+bool BaseHeap::TryQueryRangeAccessLockFree(uint32_t low_address, uint32_t high_address,
+                                           rex::memory::PageAccess* out_access) {
+  if (low_address > high_address || low_address < heap_base_ ||
+      (high_address - heap_base_) >= heap_size_) {
+    *out_access = rex::memory::PageAccess::kNoAccess;
+    return true;
+  }
+  const uint64_t before = page_table_sequence_.load(std::memory_order_acquire);
+  if (before & 1) {
+    return false;
+  }
+  const uint32_t low_page_number = (low_address - heap_base_) >> page_size_shift_;
+  const uint32_t high_page_number = (high_address - heap_base_) >> page_size_shift_;
+  RangeAccessBits bits;
+  for (uint32_t i = low_page_number; i <= high_page_number; ++i) {
+    PageEntry entry;
+    entry.qword = LoadPageEntry(page_table_[i]).qword;
+    bits.Add(entry.current_protect);
+  }
+  // Orders the entry loads before the recheck of the sequence.
+  std::atomic_thread_fence(std::memory_order_acquire);
+  if (page_table_sequence_.load(std::memory_order_relaxed) != before) {
+    return false;
+  }
+  *out_access = bits.Result();
+  return true;
+}
+
+rex::memory::PageAccess BaseHeap::QueryRangeAccessLocked(uint32_t low_address,
+                                                         uint32_t high_address) {
   if (low_address > high_address || low_address < heap_base_ ||
       (high_address - heap_base_) >= heap_size_) {
     return rex::memory::PageAccess::kNoAccess;
   }
-  uint32_t low_page_number = (low_address - heap_base_) >> page_size_shift_;
-  uint32_t high_page_number = (high_address - heap_base_) >> page_size_shift_;
-  bool all_readable = true;
-  bool all_writable = true;
+  const uint32_t low_page_number = (low_address - heap_base_) >> page_size_shift_;
+  const uint32_t high_page_number = (high_address - heap_base_) >> page_size_shift_;
+  RangeAccessBits bits;
   {
     std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
     for (uint32_t i = low_page_number; i <= high_page_number; ++i) {
-      uint32_t page_protect = page_table_[i].current_protect;
-      if (!(page_protect & memory::kMemoryProtectRead)) {
-        all_readable = false;
-      }
-      if (!(page_protect & memory::kMemoryProtectWrite) &&
-          !(page_protect & memory::kMemoryProtectWriteCombine)) {
-        all_writable = false;
-      }
+      bits.Add(LoadPageEntry(page_table_[i]).current_protect);
     }
   }
-  if (all_readable && all_writable) {
-    return rex::memory::PageAccess::kReadWrite;
-  } else if (all_readable) {
-    return rex::memory::PageAccess::kReadOnly;
-  } else {
-    return rex::memory::PageAccess::kNoAccess;
-  }
+  return bits.Result();
 }
 
 VirtualHeap::VirtualHeap() = default;
@@ -2027,6 +2135,9 @@ bool PhysicalHeap::Alloc(uint32_t size, uint32_t alignment, uint32_t allocation_
   }
   std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
 
+  // Bracket before the parent mapping changes: host access for these pages changes there.
+  PageTableWrite table_write(*this);
+
   // Allocate from parent heap (gets our physical address in 0-512mb).
   uint32_t parent_heap_start = GetPhysicalAddress(heap_base_);
   uint32_t parent_heap_end = GetPhysicalAddress(heap_base_ + (heap_size_ - 1));
@@ -2062,6 +2173,8 @@ bool PhysicalHeap::AllocFixed(uint32_t base_address, uint32_t size, uint32_t ali
   // AcquireHostPageReconcileLock for why the order matters.
   auto global_lock = global_critical_region_.Acquire();
   std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
+
+  PageTableWrite table_write(*this);
 
   // Allocate from parent heap (gets our physical address in 0-512mb).
   // NOTE: this can potentially overwrite heap contents if there are already
@@ -2119,6 +2232,8 @@ bool PhysicalHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint3
   }
   std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
 
+  PageTableWrite table_write(*this);
+
   // Allocate from parent heap (gets our physical address in 0-512mb).
   low_address = std::max(heap_base_, low_address);
   high_address = std::min(heap_base_ + (heap_size_ - 1), high_address);
@@ -2153,9 +2268,13 @@ bool PhysicalHeap::Decommit(uint32_t address, uint32_t size) {
   auto global_lock = global_critical_region_.Acquire();
 
   uint32_t parent_address = GetPhysicalAddress(address);
-  if (!parent_heap_->Decommit(parent_address, size)) {
-    REXSYS_ERROR("PhysicalHeap::Decommit failed due to parent heap failure");
-    return false;
+  {
+    // Closed before the callbacks, which must not run under heap_mutex_.
+    PageTableWrite table_write(*this);
+    if (!parent_heap_->Decommit(parent_address, size)) {
+      REXSYS_ERROR("PhysicalHeap::Decommit failed due to parent heap failure");
+      return false;
+    }
   }
 
   // Not caring about the contents anymore.
@@ -2168,9 +2287,12 @@ bool PhysicalHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
   auto global_lock = global_critical_region_.Acquire();
 
   uint32_t parent_base_address = GetPhysicalAddress(base_address);
-  if (!parent_heap_->Release(parent_base_address, out_region_size)) {
-    REXSYS_ERROR("PhysicalHeap::Release failed due to parent heap failure");
-    return false;
+  {
+    PageTableWrite table_write(*this);
+    if (!parent_heap_->Release(parent_base_address, out_region_size)) {
+      REXSYS_ERROR("PhysicalHeap::Release failed due to parent heap failure");
+      return false;
+    }
   }
 
   // Must invalidate here because the range being released may be reused in
@@ -2207,12 +2329,15 @@ bool PhysicalHeap::Protect(uint32_t address, uint32_t size, uint32_t protect,
     }
   }
 
-  if (!parent_heap_->Protect(GetPhysicalAddress(address), size, protect, old_protect)) {
-    REXSYS_ERROR("PhysicalHeap::Protect failed due to parent heap failure");
-    return false;
+  bool protected_range;
+  {
+    PageTableWrite table_write(*this);
+    if (!parent_heap_->Protect(GetPhysicalAddress(address), size, protect, old_protect)) {
+      REXSYS_ERROR("PhysicalHeap::Protect failed due to parent heap failure");
+      return false;
+    }
+    protected_range = BaseHeap::Protect(address, size, protect);
   }
-
-  const bool protected_range = BaseHeap::Protect(address, size, protect);
   ForgetWatches(first, span);
   return protected_range;
 }
@@ -2306,7 +2431,7 @@ void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address, uint32_t len
       continue;
     }
     rex::memory::PageAccess current_page_access =
-        ToPageAccess(page_table_[guest_page_number].current_protect);
+        ToPageAccess(LoadPageEntry(page_table_[guest_page_number]).current_protect);
     bool protect_system_page = false;
     // TODO(Triang3l): Enable data providers.
     if (enable_invalidation_notifications &&
@@ -2476,7 +2601,7 @@ bool PhysicalHeap::TriggerCallbacks(std::unique_lock<std::recursive_mutex> globa
           !(system_page_flags_[i >> 6].restore_write_on_unwatch & (uint64_t(1) << (i & 63)))) {
         uint32_t guest_page_number =
             rex::sat_sub(i * system_page_size_, host_address_offset()) >> page_size_shift_;
-        if (ToPageAccess(page_table_[guest_page_number].current_protect) !=
+        if (ToPageAccess(LoadPageEntry(page_table_[guest_page_number]).current_protect) !=
             rex::memory::PageAccess::kReadWrite) {
           unprotect_page = false;
         }

@@ -11,6 +11,8 @@
 
 #pragma once
 
+#include <cassert>
+#include <cstdint>
 #include <mutex>
 
 namespace rex::thread {
@@ -79,6 +81,32 @@ class global_critical_region {
   // Check owns_lock() to see if the lock was successfully acquired.
   inline std::unique_lock<std::recursive_mutex> TryAcquire() {
     return std::unique_lock<std::recursive_mutex>(mutex(), std::try_to_lock);
+  }
+};
+
+// Guest interrupt-disable state for generated mfmsr and mtmsrd code. Only the global critical
+// region's owner has a nonzero depth, so EnableBit() answers from a per-thread count without
+// taking the region.
+class guest_interrupts {
+ public:
+  static uint64_t EnableBit() { return Depth() ? 0 : 0x8000; }
+
+  static void Disable() {
+    global_critical_region::mutex().lock();
+    ++Depth();
+  }
+
+  static void Enable() {
+    int32_t& depth = Depth();
+    assert(depth >= 1 && "Enable called without matching Disable");
+    --depth;
+    global_critical_region::mutex().unlock();
+  }
+
+ private:
+  static int32_t& Depth() {
+    static thread_local int32_t depth = 0;
+    return depth;
   }
 };
 

@@ -5,6 +5,7 @@ set(CODEGEN_CORE_SOURCES
     codegen.cpp
     codegen_flags.cpp
     analyze.cpp
+    atomic_window.cpp
     code_emitter.cpp
     decoded_binary.cpp
     codegen_writer.cpp

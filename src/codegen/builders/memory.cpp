@@ -206,12 +206,14 @@ bool build_ldux(BuilderContext& ctx) {
 //=============================================================================
 
 bool build_lwarx(BuilderContext& ctx) {
-  emitAtomicLoadReserve(ctx, "uint32_t", "__builtin_bswap32", "u32");
+  emitAtomicLoadReserve(ctx, "uint32_t", "__builtin_bswap32", "u32",
+                        ctx.elidedLockSites->count(ctx.base));
   return true;
 }
 
 bool build_ldarx(BuilderContext& ctx) {
-  emitAtomicLoadReserve(ctx, "uint64_t", "__builtin_bswap64", "u64");
+  emitAtomicLoadReserve(ctx, "uint64_t", "__builtin_bswap64", "u64",
+                        ctx.elidedLockSites->count(ctx.base));
   return true;
 }
 

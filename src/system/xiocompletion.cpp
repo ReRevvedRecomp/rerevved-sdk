@@ -9,7 +9,9 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <rex/system/guest_stop.h>
 #include <rex/system/xiocompletion.h>
+#include <rex/system/xthread.h>
 
 namespace rex::system {
 
@@ -29,7 +31,10 @@ void XIOCompletion::QueueNotification(IONotification& notification) {
 
 bool XIOCompletion::WaitForNotification(uint64_t wait_ticks, IONotification* notify) {
   auto ms = std::chrono::milliseconds(TimeoutTicksToMs(wait_ticks));
+  GuestStopBlockedScope blocked;
   auto res = rex::thread::Wait(notification_semaphore_.get(), false, ms);
+  blocked.End();
+  XThread::ParkIfStopping();
   if (res == rex::thread::WaitResult::kSuccess) {
     std::unique_lock<std::mutex> lock(notification_lock_);
     assert_false(notifications_.empty());

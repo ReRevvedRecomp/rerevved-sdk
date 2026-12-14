@@ -22,6 +22,7 @@ set(REXSYSTEM_SOURCES
     xobject.cpp
     xmodule.cpp
     guest_path.cpp
+    guest_stop.cpp
     game_data_selector.cpp
 
     # Shared Xenos command decoding and register ownership. These sources

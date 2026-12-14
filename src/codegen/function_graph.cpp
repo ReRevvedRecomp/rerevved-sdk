@@ -12,6 +12,7 @@
 #include "ppc/disasm.h"
 #include "builders/builder_context.h"
 #include "builders.h"
+#include "atomic_window.h"
 
 #include <algorithm>
 #include <cassert>
@@ -503,6 +504,8 @@ std::string FunctionNode::emitCpp(const EmitContext& ctx) const {
   ppc_insn insn;
   std::unordered_set<size_t> emittedLabels;
 
+  std::unordered_set<uint32_t> elidedLockSites;
+
   for (const auto& block : blocks()) {
     auto blockBase = block.base;
     auto blockEnd = block.end();
@@ -584,10 +587,31 @@ std::string FunctionNode::emitCpp(const EmitContext& ctx) const {
         bool hasHookBefore =
             (hookIt != ctx.config.midAsmHooks.end() && !hookIt->second.afterInstruction);
 
+        if (ctx.config.elideAtomicInterruptWindows && !ctx.config.skipMsr &&
+            IsInterruptDisableMsr(insn)) {
+          auto isEntry = [&](uint32_t addr) {
+            return labels.count(addr) != 0 || ctx.graph.isEntryPoint(addr) ||
+                   ctx.config.midAsmHooks.count(addr) != 0 ||
+                   ctx.config.switchTables.count(addr) != 0;
+          };
+          // A mid-asm hook on the disable itself also runs inside the window.
+          if (ctx.config.midAsmHooks.count(blockBase) == 0) {
+            auto leave =
+                FindPureAtomicWindowEnd(data, blockBase, (blockEnd - blockBase) / 4, isEntry);
+            if (leave) {
+              // The reservation load is always the word after the disable.
+              elidedLockSites.insert(blockBase);
+              elidedLockSites.insert(blockBase + 4);
+              elidedLockSites.insert(*leave);
+            }
+          }
+        }
+
         // Dispatch instruction to builder
         int id = insn.opcode->id;
-        BuilderContext builderCtx{body,           ctx,      *this,   insn, blockBase, data,
-                                  localVariables, csrState, activeJt};
+        BuilderContext builderCtx{
+            body,     ctx,      *this,           insn, blockBase, data, localVariables,
+            csrState, activeJt, &elidedLockSites};
 
         if (hasHookBefore) {
           builderCtx.emit_mid_asm_hook();
