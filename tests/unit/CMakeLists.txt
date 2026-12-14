@@ -85,6 +85,7 @@ add_executable(unit_tests
     input/input_assignment_test.cpp
     input/mnk_input_driver_test.cpp
     input/sdl_input_driver_test.cpp
+    codegen/atomic_window_test.cpp
     codegen/codegen_writer_test.cpp
     codegen/output_partition_test.cpp
     codegen/output_stamp_test.cpp
