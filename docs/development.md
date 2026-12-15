@@ -48,12 +48,13 @@ use its `-release` build and test presets. The artifact workflow covers
 `win-amd64`, `linux-amd64`, `linux-arm64`, `mac-amd64`, and `mac-arm64`. A
 `win-arm64` preset also exists, but is not in that artifact workflow.
 
-The Unix artifact jobs configure with `REXGLUE_BUILD_PPC_TESTS=OFF` and run only
-the selected mod plugin tests. To match that configuration, add the option
+The Unix artifact jobs configure with `REXGLUE_BUILD_PPC_TESTS=OFF` and run
+the mod plugin and POSIX wait tests. To match that configuration, add the option
 during configure and use:
 
 ```text
 ctest --preset <platform>-release -R '^mod_plugin\.' --output-on-failure --no-tests=error
+ctest --preset <platform>-release -R '^posix_wait\.' --output-on-failure --no-tests=error
 ```
 
 A focused test pass does not replace the full applicable suite. Run the full

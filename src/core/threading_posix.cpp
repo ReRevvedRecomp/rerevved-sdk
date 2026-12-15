@@ -265,6 +265,25 @@ static sem_t* RexCreateAnonymousSemaphore() {
 }
 #endif  // __APPLE__
 
+namespace {
+
+using WaitClock = std::chrono::steady_clock;
+constexpr auto kAlertablePollSlice = std::chrono::milliseconds(1);
+
+WaitClock::time_point WaitDeadline(std::chrono::milliseconds timeout) {
+  if (timeout == std::chrono::milliseconds::max()) {
+    return WaitClock::time_point::max();
+  }
+  return WaitClock::now() + timeout;
+}
+
+// Rounding a partially elapsed 1 ms slice to whole milliseconds turns it into a busy wait.
+WaitClock::time_point PollDeadline(WaitClock::time_point deadline) {
+  return std::min(deadline, WaitClock::now() + kAlertablePollSlice);
+}
+
+}  // namespace
+
 class PosixConditionBase {
  public:
   PosixConditionBase() {
@@ -285,7 +304,7 @@ class PosixConditionBase {
   virtual ~PosixConditionBase() = default;
   virtual bool Signal() = 0;
 
-  WaitResult Wait(std::chrono::milliseconds timeout) {
+  WaitResult WaitUntil(WaitClock::time_point deadline) {
     bool executed;
     auto predicate = [this] { return this->signaled(); };
 #if REX_PLATFORM_LINUX
@@ -303,11 +322,11 @@ class PosixConditionBase {
     if (predicate()) {
       executed = true;
     } else {
-      if (timeout == std::chrono::milliseconds::max()) {
+      if (deadline == WaitClock::time_point::max()) {
         cond_.wait(lock, predicate);
         executed = true;  // Did not time out;
       } else {
-        executed = cond_.wait_for(lock, timeout, predicate);
+        executed = cond_.wait_until(lock, deadline, predicate);
       }
     }
     if (executed) {
@@ -318,20 +337,14 @@ class PosixConditionBase {
     }
   }
 
-  static std::pair<WaitResult, size_t> WaitMultiple(std::vector<PosixConditionBase*>&& handles,
-                                                    bool wait_all,
-                                                    std::chrono::milliseconds timeout) {
+  static std::pair<WaitResult, size_t> WaitMultiple(const std::vector<PosixConditionBase*>& handles,
+                                                    bool wait_all, WaitClock::time_point deadline) {
     assert_true(!handles.empty());
 
     if (handles.size() == 1) {
-      auto result = handles[0]->Wait(timeout);
+      auto result = handles[0]->WaitUntil(deadline);
       return std::make_pair(result, 0);
     }
-
-    auto start_time = std::chrono::steady_clock::now();
-    auto end_time = (timeout == std::chrono::milliseconds::max())
-                        ? std::chrono::steady_clock::time_point::max()
-                        : start_time + timeout;
 
     while (true) {
       size_t first_signaled = std::numeric_limits<size_t>::max();
@@ -404,18 +417,11 @@ class PosixConditionBase {
 
       locks.clear();
 
-      auto now = std::chrono::steady_clock::now();
-      if (now >= end_time) {
+      if (WaitClock::now() >= deadline) {
         return std::make_pair<WaitResult, size_t>(WaitResult::kTimeout, 0);
       }
 
-      if (timeout == std::chrono::milliseconds::max()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-      } else {
-        auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - now);
-        auto sleep_time = std::min(remaining, std::chrono::milliseconds(1));
-        std::this_thread::sleep_for(sleep_time);
-      }
+      std::this_thread::sleep_until(PollDeadline(deadline));
     }
   }
 
@@ -1068,8 +1074,6 @@ bool DispatchCurrentThreadUserCallback() {
 
 namespace {
 
-constexpr auto kAlertablePollSlice = std::chrono::milliseconds(1);
-
 class ScopedAlertableState {
  public:
   explicit ScopedAlertableState(bool alertable) : alertable_(alertable) {
@@ -1086,31 +1090,6 @@ class ScopedAlertableState {
  private:
   bool alertable_;
 };
-
-std::chrono::steady_clock::time_point ComputeAlertableDeadline(std::chrono::milliseconds timeout) {
-  if (timeout == std::chrono::milliseconds::max()) {
-    return std::chrono::steady_clock::time_point::max();
-  }
-  return std::chrono::steady_clock::now() + timeout;
-}
-
-bool HasAlertableTimeoutElapsed(std::chrono::steady_clock::time_point deadline) {
-  return deadline != std::chrono::steady_clock::time_point::max() &&
-         std::chrono::steady_clock::now() >= deadline;
-}
-
-std::chrono::milliseconds ComputeAlertableWaitTimeout(
-    std::chrono::steady_clock::time_point deadline) {
-  if (deadline == std::chrono::steady_clock::time_point::max()) {
-    return kAlertablePollSlice;
-  }
-  auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-      deadline - std::chrono::steady_clock::now());
-  if (remaining <= std::chrono::milliseconds::zero()) {
-    return std::chrono::milliseconds::zero();
-  }
-  return std::min(remaining, kAlertablePollSlice);
-}
 
 }  // namespace
 
@@ -1157,21 +1136,21 @@ WaitResult Wait(WaitHandle* wait_handle, bool is_alertable, std::chrono::millise
   if (posix_wait_handle == nullptr) {
     return WaitResult::kFailed;
   }
+  const auto deadline = WaitDeadline(timeout);
   if (!is_alertable) {
-    return posix_wait_handle->condition().Wait(timeout);
+    return posix_wait_handle->condition().WaitUntil(deadline);
   }
 
   ScopedAlertableState alertable_state_guard(true);
-  auto deadline = ComputeAlertableDeadline(timeout);
 
   while (true) {
     if (DispatchCurrentThreadUserCallback()) {
       return WaitResult::kUserCallback;
     }
-    if (HasAlertableTimeoutElapsed(deadline)) {
+    if (WaitClock::now() >= deadline) {
       return WaitResult::kTimeout;
     }
-    auto result = posix_wait_handle->condition().Wait(ComputeAlertableWaitTimeout(deadline));
+    auto result = posix_wait_handle->condition().WaitUntil(PollDeadline(deadline));
     if (result != WaitResult::kTimeout) {
       return result;
     }
@@ -1180,7 +1159,6 @@ WaitResult Wait(WaitHandle* wait_handle, bool is_alertable, std::chrono::millise
 
 WaitResult SignalAndWait(WaitHandle* wait_handle_to_signal, WaitHandle* wait_handle_to_wait_on,
                          bool is_alertable, std::chrono::milliseconds timeout) {
-  auto result = WaitResult::kFailed;
   auto posix_wait_handle_to_signal = dynamic_cast<PosixWaitHandle*>(wait_handle_to_signal);
   auto posix_wait_handle_to_wait_on = dynamic_cast<PosixWaitHandle*>(wait_handle_to_wait_on);
   if (posix_wait_handle_to_signal == nullptr || posix_wait_handle_to_wait_on == nullptr) {
@@ -1190,24 +1168,7 @@ WaitResult SignalAndWait(WaitHandle* wait_handle_to_signal, WaitHandle* wait_han
     return WaitResult::kFailed;
   }
 
-  if (!is_alertable) {
-    return posix_wait_handle_to_wait_on->condition().Wait(timeout);
-  }
-
-  ScopedAlertableState alertable_state_guard(true);
-  auto deadline = ComputeAlertableDeadline(timeout);
-  while (true) {
-    if (DispatchCurrentThreadUserCallback()) {
-      return WaitResult::kUserCallback;
-    }
-    if (HasAlertableTimeoutElapsed(deadline)) {
-      return WaitResult::kTimeout;
-    }
-    result = posix_wait_handle_to_wait_on->condition().Wait(ComputeAlertableWaitTimeout(deadline));
-    if (result != WaitResult::kTimeout) {
-      return result;
-    }
-  }
+  return Wait(wait_handle_to_wait_on, is_alertable, timeout);
 }
 
 std::pair<WaitResult, size_t> WaitMultiple(WaitHandle* wait_handles[], size_t wait_handle_count,
@@ -1222,21 +1183,20 @@ std::pair<WaitResult, size_t> WaitMultiple(WaitHandle* wait_handles[], size_t wa
     }
     conditions.push_back(&handle->condition());
   }
+  const auto deadline = WaitDeadline(timeout);
   if (!is_alertable) {
-    return PosixConditionBase::WaitMultiple(std::move(conditions), wait_all, timeout);
+    return PosixConditionBase::WaitMultiple(conditions, wait_all, deadline);
   }
 
   ScopedAlertableState alertable_state_guard(true);
-  auto deadline = ComputeAlertableDeadline(timeout);
   while (true) {
     if (DispatchCurrentThreadUserCallback()) {
       return std::make_pair(WaitResult::kUserCallback, 0);
     }
-    if (HasAlertableTimeoutElapsed(deadline)) {
+    if (WaitClock::now() >= deadline) {
       return std::make_pair(WaitResult::kTimeout, 0);
     }
-    auto result = PosixConditionBase::WaitMultiple(std::vector<PosixConditionBase*>(conditions),
-                                                   wait_all, ComputeAlertableWaitTimeout(deadline));
+    auto result = PosixConditionBase::WaitMultiple(conditions, wait_all, PollDeadline(deadline));
     if (result.first != WaitResult::kTimeout) {
       return result;
     }
