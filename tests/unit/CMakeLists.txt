@@ -247,8 +247,7 @@ if(UNIX AND NOT APPLE)
     )
 endif()
 
-# The full suite includes host-specific cases. Unix artifact builds exercise
-# the portable mod loader executable.
+# The full suite includes host-specific cases. Unix builds use separate executables.
 if(NOT REX_PLATFORM MATCHES "^win-")
     set_target_properties(unit_tests guest_stop_runtime_tests PROPERTIES EXCLUDE_FROM_ALL TRUE)
 endif()
@@ -301,6 +300,15 @@ catch_discover_tests(mod_plugin_tests
         LABELS "mod_plugin"
         TIMEOUT 60
 )
+
+if(UNIX)
+    add_executable(posix_wait_tests core/threading_posix_test.cpp)
+    target_link_libraries(posix_wait_tests PRIVATE rexruntime Catch2::Catch2WithMain)
+    set_target_properties(posix_wait_tests PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY $<TARGET_FILE_DIR:rexruntime>)
+    catch_discover_tests(posix_wait_tests TEST_PREFIX "posix_wait."
+        PROPERTIES LABELS "posix_wait" TIMEOUT 60)
+endif()
 
 # Compile the allocator-injection seam only into this isolated test executable.
 add_executable(mod_script_tests system/mod_script_test.cpp

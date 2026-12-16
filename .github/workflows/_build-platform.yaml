@@ -160,6 +160,16 @@ jobs:
           -R '^mod_plugin\.'
           --output-on-failure --no-tests=error
 
+      - name: Test POSIX waits
+        # Exact-commit artifacts can target SDK revisions predating these tests.
+        if: >-
+          inputs.platform != 'win-amd64' &&
+          (inputs.publish_mode != 'artifact' || hashFiles('tests/unit/core/threading_posix_test.cpp') != '')
+        run: >-
+          ctest --preset ${{ inputs.platform }}-release
+          -R '^posix_wait\.'
+          --output-on-failure --no-tests=error
+
       - name: sccache stats
         if: always()
         shell: bash
