@@ -60,6 +60,13 @@ struct PackageTree {
              << extra_mod << "[payload]\n"
              << payload;
   }
+  void WriteContent(std::string_view id) {
+    const auto package = root / id;
+    std::filesystem::create_directories(package);
+    std::ofstream(package / "mod.toml") << "manifest_version=2\n[mod]\nid='" << id
+                                        << "'\nname='Content'\nversion='1.0'\n"
+                                           "[content]\nkind='thing'\n";
+  }
 };
 const std::array<ModScriptContract, 1> kContracts = {
     {{"example.rules", 1, {"terrain_yield", "text"}}}};
@@ -115,6 +122,68 @@ TEST_CASE("Lua v2 catalog validates payload and advertised contract", "[mod_cata
     REQUIRE(unsupported.packages[0].HasBlockingError());
     if (contract.api == "example.rules" && contract.version == 1)
       REQUIRE(Message(unsupported.packages[0], "terrain_yield"));
+  }
+}
+
+TEST_CASE("v2 content table is validated and may replace the payload",
+          "[mod_catalog][mod_script]") {
+  PackageTree tree;
+  const auto write = [&](std::string_view content, bool payload) {
+    const auto package = tree.root / "content";
+    std::filesystem::create_directories(package);
+    std::ofstream(package / "main.lua") << "return {answer=42}";
+    std::ofstream(package / "thing.toml") << "name='Thing'\n";
+    std::ofstream(package / "thing.toml.bak") << "name='Thing'\n";
+    std::ofstream manifest(package / "mod.toml");
+    manifest << "manifest_version=2\n"
+             << content << "[mod]\nid='content'\nname='Content'\nversion='1.0'\n";
+    if (payload)
+      manifest << "[payload]\nkind='lua'\nentry='main.lua'\napi='example.rules'\n"
+                  "api_version=1\nrequires=['terrain_yield']\n";
+  };
+  write("[content]\nkind='thing'\ndefinition='thing.toml'\n", false);
+  {
+    // No script contract is needed without a payload.
+    const auto catalog = Discover(tree, {});
+    const auto& package = *catalog.Find("content");
+    REQUIRE(package.status == ModPackageStatus::kReady);
+    REQUIRE(package.diagnostics.empty());
+    REQUIRE(package.payload_kind == ModPayloadKind::kNone);
+    REQUIRE(package.content_kind == "thing");
+    REQUIRE(package.content_definition == "thing.toml");
+    REQUIRE(package.content_definition_path == tree.root / "content/thing.toml");
+    REQUIRE(package.entry.empty());
+  }
+  write("[content]\nkind='thing'\n", true);
+  {
+    const auto catalog = Discover(tree);
+    const auto& package = *catalog.Find("content");
+    REQUIRE(package.status == ModPackageStatus::kReady);
+    REQUIRE(package.payload_kind == ModPayloadKind::kLua);
+    REQUIRE(package.content_kind == "thing");
+    REQUIRE(package.content_definition.empty());
+  }
+  write("", false);
+  REQUIRE(Message(*Discover(tree).Find("content"), "missing required [payload] table"));
+  for (const auto content :
+       {"content='thing'\n", "[content]\n", "[content]\nkind=''\n", "[content]\nkind='Thing'\n",
+        "[content]\nkind=1\n", "[content]\nkind='thing'\nother=true\n",
+        "[content]\nkind='thing'\ncode='native'\n", "[content]\nkind='thing'\ndefinition=1\n",
+        "[content]\nkind='thing'\ndefinition=''\n",
+        "[content]\nkind='thing'\ndefinition='absent.toml'\n",
+        "[content]\nkind='thing'\ndefinition='../thing.toml'\n",
+        "[content]\nkind='thing'\ndefinition='sub/thing.toml'\n",
+        "[content]\nkind='thing'\ndefinition='thing'\n",
+        "[content]\nkind='thing'\ndefinition='.toml'\n",
+        "[content]\nkind='thing'\ndefinition='thing.toml.bak'\n",
+        "[content]\nkind='thing'\ndefinition='nul.toml'\n"}) {
+    INFO(content);
+    for (const bool payload : {false, true}) {
+      write(content, payload);
+      const auto catalog = Discover(tree);
+      REQUIRE(catalog.Find("content")->HasBlockingError());
+      REQUIRE(catalog.Find("content")->status == ModPackageStatus::kInvalidManifest);
+    }
   }
 }
 
@@ -644,4 +713,63 @@ TEST_CASE("App lock provider is safe to flip while another thread reads it",
     REQUIRE((!reason || *reason == "busy"));
   }
   writer.join();
+}
+
+TEST_CASE("Apply activates a content package without a script request", "[mod_script]") {
+  PackageTree tree;
+  tree.Write("rules");
+  tree.WriteContent("thing");
+  auto host = std::make_shared<ReplacementHost>();
+  rex::Runtime runtime({}, tree.root / "profile");
+  rex::RuntimeConfig config;
+  config.tool_mode = true;
+  config.mod_script_host = host;
+  REQUIRE(runtime.Setup(std::move(config)) == 0);
+  runtime.RescanModCatalog();
+  REQUIRE(runtime.ApplyModLoadout(std::vector<std::string>{"rules"}).succeeded());
+  const auto rules_only = runtime.active_mod_script_digest();
+  REQUIRE(runtime.ApplyModLoadout(std::vector<std::string>{"thing", "rules"}).succeeded());
+  REQUIRE(host->active == std::vector<std::string>{"rules"});
+  REQUIRE(runtime.mod_catalog().Find("thing")->active);
+  REQUIRE(runtime.mod_catalog().Find("thing")->active_order == 0);
+  REQUIRE(runtime.mod_catalog().Find("rules")->active_order == 1);
+  REQUIRE(runtime.active_mods_info().size() == 2);
+  REQUIRE_FALSE(runtime.restart_required());
+  REQUIRE(runtime.active_mod_script_digest() != rules_only);
+  REQUIRE(runtime.ApplyModLoadout(std::vector<std::string>{"rules"}).succeeded());
+  REQUIRE_FALSE(runtime.mod_catalog().Find("thing")->active);
+  REQUIRE(runtime.active_mod_states().size() == 1);
+  REQUIRE(runtime.active_mod_script_digest() == rules_only);
+  REQUIRE_FALSE(runtime.restart_required());
+}
+
+TEST_CASE("Launch activates a content package without a script host call", "[mod_script]") {
+  PackageTree tree;
+  tree.WriteContent("thing");
+  tree.Write("good");
+  auto catalog = Discover(tree);
+  const std::vector<ModPackage> packages = {*catalog.Find("thing"), *catalog.Find("good")};
+  std::vector<std::string> calls;
+  calls.reserve(1);
+  auto host = std::make_shared<FakeHost>();
+  rex::Runtime runtime({}, tree.root / "profile");
+  host->runtime = &runtime;
+  host->calls = &calls;
+  rex::RuntimeConfig config;
+  config.tool_mode = true;
+  config.mod_script_host = host;
+  REQUIRE(runtime.Setup(std::move(config)) == 0);
+  runtime.RescanModCatalog();
+  DispatchModLaunch(runtime, packages, [](const auto&) { FAIL("unexpected native callback"); });
+  REQUIRE(calls == std::vector<std::string>{"good"});
+  REQUIRE(runtime.mod_catalog().Find("thing")->active);
+  REQUIRE(runtime.mod_catalog().Find("thing")->active_order == 0);
+  REQUIRE(runtime.mod_catalog().Find("good")->active_order == 1);
+
+  // Without a script host the content package still activates.
+  rex::Runtime hostless({}, tree.root / "hostless");
+  hostless.RescanModCatalog();
+  DispatchModLaunch(hostless, packages, [](const auto&) { FAIL("unexpected native callback"); });
+  REQUIRE(hostless.mod_catalog().Find("thing")->active);
+  REQUIRE_FALSE(hostless.mod_catalog().Find("good")->active);
 }
