@@ -350,9 +350,14 @@ ModScriptRunResult RunModScript(std::string_view name, std::string_view source,
 }
 
 bool IsSafeModScriptEntry(const std::filesystem::path& root, std::string_view entry) {
-  if (entry.size() <= 4 || !entry.ends_with(".lua") || entry.find_first_of("/\\:") != entry.npos ||
-      entry.find('\0') != entry.npos || entry == "." || entry == ".." ||
-      IsReservedDeviceStem(entry.substr(0, entry.size() - 4)))
+  return entry.size() > 4 && entry.ends_with(".lua") && IsSafeModPackageFile(root, entry);
+}
+
+bool IsSafeModPackageFile(const std::filesystem::path& root, std::string_view entry) {
+  const auto extension = entry.rfind('.');
+  if (extension == entry.npos || extension == 0 || extension + 1 == entry.size() ||
+      entry.find_first_of("/\\:") != entry.npos || entry.find('\0') != entry.npos ||
+      IsReservedDeviceStem(entry.substr(0, extension)))
     return false;
   const auto path = root / std::string(entry);
   std::error_code error;

@@ -15,7 +15,8 @@ class Runtime;
 namespace system {
 
 inline constexpr uint32_t kModManifestVersionScript = 2;
-enum class ModPayloadKind : uint8_t { kNative, kLua };
+// kNone is a version-2 package that declares [content] and has no [payload].
+enum class ModPayloadKind : uint8_t { kNative, kLua, kNone };
 
 // The decoded data owns its storage and remains valid after the VM closes.
 // Integer keys sort before string keys; strings sort by byte value.
@@ -70,6 +71,9 @@ ModScriptRunResult RunModScript(std::string_view chunk_name, std::string_view so
                                 const ModScriptLimits& limits = {});
 // Checks the direct-child filename and regular, non-linked file without executing it.
 bool IsSafeModScriptEntry(const std::filesystem::path& mod_root, std::string_view entry);
+// The same check for any direct-child file with a stem and an extension. A
+// reader repeats it at the point of use, since the file can change after discovery.
+bool IsSafeModPackageFile(const std::filesystem::path& mod_root, std::string_view name);
 ModScriptRunResult RunModScriptFile(const std::filesystem::path& mod_root, std::string_view entry,
                                     const ModScriptLimits& limits = {});
 struct ModScriptContract {

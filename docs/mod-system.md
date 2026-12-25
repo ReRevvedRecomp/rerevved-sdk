@@ -104,6 +104,29 @@ native package with a complete Lua package in a fresh directory; extracting over
 it leaves `code/` and fails validation. Preserve local edits and backups outside
 discovery roots.
 
+### Content table
+
+A version-2 manifest may declare what the package adds to the title:
+
+```toml
+[content]
+kind = "example-kind"
+definition = "example.toml"
+```
+
+`kind` is 1 to 63 lowercase ASCII letters, digits, underscores or hyphens.
+The optional `definition` names a regular file directly in the package
+folder, not a link: at most 63 of the same characters with exactly one dot,
+between a stem and an extension. Reserved device stems and reparse points
+are rejected as for a Lua entry. Other `[content]` fields are errors. The SDK
+reports both values and the definition path on the package record; the title
+owns the set of kinds and the definition format, and repeats
+`IsSafeModPackageFile` when it reads the file.
+
+A manifest with `[content]` may omit `[payload]`. Such a package runs no
+script, needs no script contract, and becomes active with the enabled set
+like a Lua package. A manifest with neither table is an error.
+
 ### Lua environment and bounds
 
 The SDK embeds [Lua 5.5.1](../thirdparty/lua/README.md). Every invocation uses a
@@ -205,7 +228,8 @@ and version, ordered declared domains, and the typed decoded value tree. Table
 keys use the decoder's canonical order. Source formatting or comments that
 produce the same decoded values do not change the digest. Integer and number
 values retain their distinct types. An accepted empty Lua loadout has its own
-digest. Before the first successful replacement the string is empty.
+digest. Before the first successful replacement the string is empty. A
+package without a payload contributes its ID and content kind.
 
 The digest excludes native DLLs, asset contents, and title-specific effective
 rule interpretation. Package versions remain separate metadata. Matching Lua
